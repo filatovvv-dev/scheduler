@@ -95,18 +95,19 @@ def generate_schedule(data: ProjectData, ym: str,
         norm = MONTHLY_NORM_HOURS.get(emp.rate, 160)
         return hours_used[emp.id] / max(norm, 1)
 
-    def is_eve(dnum: int) -> bool:
-        """Забронирован ли день ``dnum`` как канун чьего-то дежурства.
+    def is_slot_day(emp_id: int, dnum: int) -> bool:
+        """День ``dnum`` — слот ротации (день дежурства) данного сотрудника.
 
-        День d является «кануном», если для какого-либо дежурного сотрудника
-        его слот ротации приходится на d+1: ((d+1-1-slot) % step)==0, т.е.
-        (d - slot) % step == 0. В такие дни профессии дневные смены не
-        ставятся — они нужны для бесперебойной ротации суточных дежурств.
+        Проверка привязана к конкретному сотруднику (а не ко всем сразу):
+        глобальная блокировка «канунов» ошибочно запрещала бы дневные смены
+        в любой день месяца, когда у профессии несколько дежурных со сдвигом
+        стартовых слотов.
         """
-        for eid, (slot, step) in slot_info.items():
-            if dnum >= 1 and (dnum - slot) % step == 0:
-                return True
-        return False
+        info = slot_info.get(emp_id)
+        if info is None:
+            return False
+        slot, step = info
+        return dnum >= 1 and (dnum - 1 - slot) % step == 0
 
     def can_take(emp: Employee, dnum: int, code: str) -> bool:
         """Можно ли поставить сотруднику смену ``code`` в день ``dnum``."""
@@ -119,21 +120,18 @@ def generate_schedule(data: ProjectData, ym: str,
             return False
         prev_code = grid.get((emp.id, dnum - 1))
         nxt_code = grid.get((emp.id, dnum + 1))
-        prev_code = grid.get((emp.id, dnum - 1))
-        nxt_code = grid.get((emp.id, dnum + 1))
         if code == "Н":
             # суточное дежурство: предыдущий и следующий дни должны быть
             # свободны (24 ч работы + обязательный день отдыха).
-            # Исключение — «канун» собственного слота ротации: этот день
-            # зарезервирован за нами и дневные смены в него не ставятся.
-            if prev_code or (nxt_code and not is_eve(dnum + 1)):
+            if prev_code or nxt_code:
                 return False
         else:
             # обычную смену нельзя ставить ни до, ни после суточного дежурства
             if prev_code == "Н" or nxt_code == "Н":
                 return False
-            # и нельзя занимать канун предстоящего дежурства этого сотрудника
-            if is_eve(dnum + 1):
+            # и нельзя занимать канун собственного предстоящего дежурства:
+            # этот день зарезервирован за ротацией данного сотрудника
+            if is_slot_day(emp.id, dnum + 1):
                 return False
         if hours_used[emp.id] + SHIFT_HOURS.get(code, 0) > norm_of(emp):
             return False
@@ -149,10 +147,12 @@ def generate_schedule(data: ProjectData, ym: str,
         by_prof.setdefault(e.profession, []).append(e)
 
     # Слоты ротации суточных дежурств: для каждой профессии с ночной
-    # потребностью n_nightcandidate-сотрудники (допуск к Н + наркотики)
-    # занимают циклические слоты; день d — «слотовый» для сотрудника с
-    # номером s, если (d-1-s) % (2*n_night) == 0. В слотовый день сотрудник
-    # отдыхает накануне дежурства — дневные смены ему не ставятся.
+    # потребностью кандидаты (право на Н + допуск к наркотикам) занимают
+    # циклические слоты; день d — «слотовый» (день дежурства) для сотрудника
+    # с номером s, если (d-1-s) % step == 0. Шаг ротации = len(pool): при
+    # len(pool) >= 2*n_night это даёт равномерное распределение без наложений
+    # слотов и обязательных дней отдыха. Накануне своего слотового дня
+    # сотрудник дневные смены не получает (см. can_take/is_slot_day).
     slot_info: dict[int, tuple[int, int]] = {}   # emp_id -> (slot, step)
     for prof, need in demand.items():
         n_night = int(need.get("night", 0))
@@ -160,7 +160,9 @@ def generate_schedule(data: ProjectData, ym: str,
             continue
         pool = [e for e in by_prof.get(prof, [])
                 if "Н" in e.allowed_shift_codes() and e.narcotics_access]
-        step = 2 * n_night
+        if not pool:
+            continue
+        step = len(pool)
         for i, e in enumerate(pool):
             slot_info[e.id] = (i, step)
 
@@ -170,6 +172,10 @@ def generate_schedule(data: ProjectData, ym: str,
     # дня. Потребность n_night в сутки закрывается ротацией сотрудников со
     # сдвигом старта; если людей не хватает — выдаём предупреждение и
     # максимально заполняем график.
+    # Важно: Н ставится ТОЛЬКО в слотовые дни ротации. Догон «любым доступным»
+    # на не-слотовых днях ломает ротацию (дежурство вне слота блокирует
+    # собственное следующее дежурство), поэтому от него отказались: непокрытая
+    # ночь честно отмечается предупреждением.
     for prof, need in demand.items():
         n_night = int(need.get("night", 0))
         if n_night <= 0:
@@ -183,39 +189,25 @@ def generate_schedule(data: ProjectData, ym: str,
             continue
         short_days = 0
         duty_count: dict[int, int] = {e.id: 0 for e in pool}
-        # Ротация: сотрудник дежурит не чаще одного раза в 2*n_night дней,
-        # старт каждого смещён на его порядковый номер — так закрываются все
-        # сутки месяца. В «слотовые» дни профессии дневные смены не ставятся
-        # (см. pass 2), поэтому соседние с дежурством дни остаются свободными.
-        step = 2 * n_night
+        step = len(pool)
         slot_of = {e.id: i for i, e in enumerate(pool)}
         for dnum in range(1, ndays + 1):
-            # в этот день дежурят сотрудники, чей слот приходится на канун
-            ideal = [e for e in pool
-                     if (dnum - slot_of[e.id]) % step == 0
-                     and can_take(e, dnum, "Н")]
-            ideal.sort(key=lambda e: (duty_count[e.id], load_ratio(e), e.id))
-            chosen = ideal[:n_night]
-            for emp in chosen:
-                assign(emp, dnum, "Н")
-                duty_count[emp.id] += 1
-            already = len(chosen)
-            if already < n_night:
-                # добора нет? пробуем любого доступного (сбой графика лучше
-                # пустой ночи), но это может стоить следующего дежурства
-                extra = [e for e in pool if e not in chosen
-                         and can_take(e, dnum, "Н")]
-                extra.sort(key=lambda e: (duty_count[e.id], load_ratio(e), e.id))
-                while already < n_night and extra:
-                    emp = extra.pop(0)
+            assigned = 0
+            # в этот день дежурят сотрудники, чей слот приходится на dnum
+            for i, emp in enumerate(pool):
+                if assigned >= n_night:
+                    break
+                if (dnum - 1 - slot_of[emp.id]) % step != 0:
+                    continue
+                if can_take(emp, dnum, "Н"):
                     assign(emp, dnum, "Н")
                     duty_count[emp.id] += 1
-                    already += 1
-            if already < n_night:
+                    assigned += 1
+            if assigned < n_night:
                 short_days += 1
                 note(f"{days[dnum-1].strftime('%d.%m')}: не удалось обеспечить "
                      f"ночное дежурство ({prof}): требуется {n_night}, "
-                     f"назначено {already}.")
+                     f"назначено {assigned}.")
         min_pool = 2 * n_night
         if short_days and len(pool) < min_pool:
             note(f"({prof}): для круглосуточного покрытия не хватает сотрудников "

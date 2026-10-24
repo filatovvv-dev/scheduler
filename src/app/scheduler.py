@@ -1,56 +1,36 @@
 # -*- coding: utf-8 -*-
 """Алгоритм автоматического формирования графика (п. 3.1.4 ТЗ).
 
-Подход — последовательное заполнение по дням с эвристическим выбором кандидатов:
+Двухпроходная эвристика в пределах месяца:
 
-* для каждого дня месяца и каждой профессии определяются потребности:
-  «дневная» (Д/В) и «ночная» (суточное дежурство Н);
-* учитываются базовые ограничения сотрудника: ставка, «только дневная»,
-  «исключение суточных дежурств»;
-* ночные суточные дежурства планируются на день d и засчитываются в покрытие
-  как дня d (вечер/ночь); дневное покрытие формируется сменами Д/В;
-* сотрудник не может работать в отпуске/больничном, до приёма на работу и
-  после увольнения; после суточного дежурства — выходной;
-* нагрузка распределяется равномерно: чем меньше смен/часов у сотрудника
-  за месяц относительно его ставки, тем выше его приоритет;
-* уже заполненные вручную (заблокированные) ячейки не перезаписываются.
+ПРОХОД 1 — суточные дежурства (Н). Для каждой профессии отбираются сотрудники,
+которым разрешены суточные дежурства (ставка >= 1, не «только дневная», без
+признака «исключение суточных») И которые имеют допуск к работе с
+наркотическими и сильнодействующими средствами (п. 2.1 ТЗ). Дежурства
+распределяются равномерно по дням с ротацией (через день), после дежурства
+предоставляется день отдыха. Если suitable сотрудников нет или их недостаточно,
+выдаётся понятное предупреждение, а график формируется частично.
 
-Если полностью покрыть потребность невозможно (мало сотрудников, слишком
-жёсткие ограничения), формируется частичный график + список причин.
+ПРОХОД 2 — дневное покрытие (Д/В/С). Суточное дежурство засчитывается и за
+дневное присутствие. Недостающие места заполняются дневными/вечерними сменами;
+для ставок 0,5/0,75 при приближении к норме часов используются сокращённые
+смены (С). Учитываются отпуска, больничные, даты приёма/увольнения и месячная
+норма часов по ставке.
+
+Ручные (заблокированные) ячейки сохраняются и не перезаписываются (п. 3.1.5);
+недопустимые ручные назначения помечаются предупреждением.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from datetime import date
-
 from .models import (
-    Employee, MONTHLY_NORM_HOURS, SHIFT_HOURS, ProjectData, STATUS_OK,
-    month_range,
+    Employee, MONTHLY_NORM_HOURS, SHIFT_HOURS, ProjectData, STATUS_NAMES,
+    STATUS_OK, month_range,
 )
 
 
-@dataclass
-class DayNeed:
-    """Потребность смены в дне: сколько человек нужно."""
-    day_need: dict[str, int] = field(default_factory=dict)     # prof -> кол-во Д/В
-    night_need: dict[str, int] = field(default_factory=dict)   # prof -> кол-во Н
-
-
-def compute_needs(data: ProjectData, ym: str) -> dict[int, DayNeed]:
-    """Потребности на каждый день месяца (одинаковы для всех дней)."""
-    demand = data.settings.demand
-    need = DayNeed(day_need={p: int(v["day"]) for p, v in demand.items()},
-                   night_need={p: int(v["night"]) for p, v in demand.items()})
-    year, month = map(int, ym.split("-"))
-    return {d.day: need for d in month_range(year, month)}
-
-
-def _working_days_left(emp: Employee, days: list[date], from_idx: int) -> int:
-    n = 0
-    for d in days[from_idx:]:
-        if emp.can_work_on(d) and emp.status_on(d) == STATUS_OK:
-            n += 1
-    return max(n, 1)
+def compute_needs(data: ProjectData, ym: str) -> dict[str, dict[str, int]]:
+    """Потребность отделения (одинакова для всех дней месяца)."""
+    return data.settings.demand
 
 
 def generate_schedule(data: ProjectData, ym: str,
@@ -62,217 +42,227 @@ def generate_schedule(data: ProjectData, ym: str,
     """
     year, month = map(int, ym.split("-"))
     days = month_range(year, month)
+    ndays = len(days)
     employees = [e for e in data.employees if e.active]
+    demand = compute_needs(data, ym)
+    warnings: list[str] = []
 
-    # 1. Собираем заблокированные (ручные) ячейки — они сохраняются всегда
+    # ---- 1. Ручные (заблокированные) ячейки --------------------------------
     cells = data.month_cells(ym)
     locked: dict[tuple[int, int], str] = {}
-    for key, val in list(cells.items()):
-        try:
-            eid_s, d_s = key.split(":")
-        except ValueError:
-            continue
-        if val.get("code") and val.get("locked"):
-            locked[(int(eid_s), int(d_s))] = val["code"]
+    if respect_locked:
+        for key, val in list(cells.items()):
+            try:
+                eid_s, d_s = key.split(":")
+            except ValueError:
+                continue
+            if val.get("code") and val.get("locked"):
+                locked[(int(eid_s), int(d_s))] = val["code"]
 
-    # 2. Полностью пересчитываем месяц, затем накладываем ручные назначения
+    # ---- 2. Полный пересчёт месяца; ручные назначения остаются -------------
     data.clear_month(ym, only_unlocked=False)
-    grid: dict[tuple[int, int], str] = {}
-    for (eid, dn), code in locked.items():
-        grid[(eid, dn)] = code
-        data.set_cell(ym, eid, dn, code, locked=True)
+    grid: dict[tuple[int, int], str] = dict(locked)
 
-    needs = compute_needs(data, ym)
     hours_used: dict[int, float] = {e.id: 0.0 for e in employees}
     shifts_used: dict[int, int] = {e.id: 0 for e in employees}
-    last_night: dict[int, int] = {}      # emp_id -> день после Н (нужен отдых)
-    pending_warnings: list[str] = []
+    emp_by_id = {e.id: e for e in employees}
 
-    # Планируем ночные суточные дежурства ЗАРАНЕЕ на весь месяц (шаг 2),
-    # чтобы корректно учитывать запрет работы на следующий день после дежурства.
-    night_plan: dict[tuple[int, int], str] = {}
-    by_prof_all: dict[str, list[Employee]] = {}
-    for e in employees:
-        by_prof_all.setdefault(e.profession, []).append(e)
+    def note(msg: str) -> None:
+        warnings.append(msg)
 
-    def _avail(emp: Employee, dnum: int, code: str) -> bool:
-        day = days[dnum - 1]
-        if not emp.can_work_on(day) or emp.status_on(day) != STATUS_OK:
-            return False
-        if code not in emp.allowed_shift_codes():
-            return False
-        if (emp.id, dnum) in grid or (emp.id, dnum) in night_plan:
-            return False
-        if (emp.id, dnum - 1) in night_plan or \
-                (emp.id, dnum + 1) in night_plan:
-            return False          # до/после дежурства — отдых
-        prev_code = grid.get((emp.id, dnum - 1))
-        if code == "Н" and prev_code == "Н":
-            return False
-        norm = MONTHLY_NORM_HOURS.get(emp.rate, 160) * data.settings.overwork_factor
-        used = hours_used.get(emp.id, 0) + SHIFT_HOURS.get(code, 0)
-        planned = sum(SHIFT_HOURS.get(c, 0)
-                      for (eid, _dn), c in night_plan.items() if eid == emp.id)
-        if used + planned > norm:
-            return False
-        return True
-
-    def _load_metric(emp: Employee) -> float:
-        norm = MONTHLY_NORM_HOURS.get(emp.rate, 160)
-        planned = sum(SHIFT_HOURS.get(c, 0)
-                      for (eid, _dn), c in night_plan.items() if eid == emp.id)
-        return (hours_used.get(emp.id, 0) + planned) / max(norm, 1)
-
-    for prof, need in needs.items():
-        pass  # потребности одинаковы по дням; см. ниже
-
-    for dnum in range(1, len(days) + 1):
-        need = needs[dnum]
-        for prof, n_night in need.night_need.items():
-            if n_night <= 0:
-                continue
-            pool = by_prof_all.get(prof, [])
-            already = sum(1 for e in pool if grid.get((e.id, dnum)) == "Н"
-                          or night_plan.get((e.id, dnum)) == "Н")
-            cand = sorted([e for e in pool if _avail(e, dnum, "Н")],
-                          key=lambda e: (_load_metric(e), shifts_used.get(e.id, 0),
-                                         e.id))
-            while already < n_night and cand:
-                emp = cand.pop(0)
-                night_plan[(emp.id, dnum)] = "Н"
-                shifts_used[emp.id] = shifts_used.get(emp.id, 0) + 1
-                hours_used[emp.id] = hours_used.get(emp.id, 0) + SHIFT_HOURS["Н"]
-                already += 1
-
-    # восстанавливаем учёт заблокированных (ручных) ячеек;
-    # если ручное назначение само нарушает ограничения — предупреждаем,
-    # но не перезаписываем его (п. 3.1.5 ТЗ)
     for (eid, dn), code in sorted(locked.items()):
-        emp = data.employee_by_id(eid)
-        if emp is None or dn < 1 or dn > len(days):
+        emp = emp_by_id.get(eid)
+        if emp is None or not (1 <= dn <= ndays):
             continue
-        hours_used[eid] = hours_used.get(eid, 0) + SHIFT_HOURS.get(code, 0)
-        shifts_used[eid] = shifts_used.get(eid, 0) + 1
-        if code == "Н":
-            last_night[eid] = dn + 1
-        status = emp.status_on(days[dn - 1])
+        hours_used[eid] += SHIFT_HOURS.get(code, 0)
+        shifts_used[eid] += 1
+        day = days[dn - 1]
+        status = emp.status_on(day)
         if status != STATUS_OK:
-            from .models import STATUS_NAMES
-            warnings_note = (f"Ручная настройка: сотрудник «{emp.name}», "
-                             f"{days[dn - 1].strftime('%d.%m')} — смена назначена "
-                             f"в период «{STATUS_NAMES.get(status, status)}».")
-            pending_warnings.append(warning_note)
+            note(f"Ручная настройка: сотрудник «{emp.name}», "
+                 f"{day.strftime('%d.%m')} — смена назначена в период "
+                 f"«{STATUS_NAMES.get(status, status)}».")
         elif code not in emp.allowed_shift_codes():
-            pending_warnings.append(
-                f"Ручная настройка: сотрудник «{emp.name}», "
-                f"{days[dn - 1].strftime('%d.%m')} — тип смены «{code}» "
-                "недопустим по режиму работы сотрудника.")
+            note(f"Ручная настройка: сотрудник «{emp.name}», "
+                 f"{day.strftime('%d.%m')} — тип смены «{code}» недопустим "
+                 "по режиму работы сотрудника.")
 
-    warnings: list[str] = list(pending_warnings)
+    def norm_of(emp: Employee) -> float:
+        return (MONTHLY_NORM_HOURS.get(emp.rate, 160)
+                * data.settings.overwork_factor)
 
-    def available(emp: Employee, dnum: int, code: str) -> bool:
+    def load_ratio(emp: Employee) -> float:
+        norm = MONTHLY_NORM_HOURS.get(emp.rate, 160)
+        return hours_used[emp.id] / max(norm, 1)
+
+    def is_eve(dnum: int) -> bool:
+        """Забронирован ли день ``dnum`` как канун чьего-то дежурства.
+
+        День d является «кануном», если для какого-либо дежурного сотрудника
+        его слот ротации приходится на d+1: ((d+1-1-slot) % step)==0, т.е.
+        (d - slot) % step == 0. В такие дни профессии дневные смены не
+        ставятся — они нужны для бесперебойной ротации суточных дежурств.
+        """
+        for eid, (slot, step) in slot_info.items():
+            if dnum >= 1 and (dnum - slot) % step == 0:
+                return True
+        return False
+
+    def can_take(emp: Employee, dnum: int, code: str) -> bool:
+        """Можно ли поставить сотруднику смену ``code`` в день ``dnum``."""
         day = days[dnum - 1]
         if not emp.can_work_on(day) or emp.status_on(day) != STATUS_OK:
             return False
         if code not in emp.allowed_shift_codes():
             return False
         if (emp.id, dnum) in grid:
-            return False                                  # одна смена в сутки
-        if code == "Н" and (last_night.get(emp.id) or 0) >= dnum:
-            return False                                  # отдых после дежурства
-        # два рабочих дня подряд с 12-часовыми сменами допускаем,
-        # но дежурство накануне — нет
+            return False
         prev_code = grid.get((emp.id, dnum - 1))
-        if code == "Н" and prev_code == "Н":
-            return False
         nxt_code = grid.get((emp.id, dnum + 1))
-        if code == "Н" and nxt_code:
-            return False
-        # ограничение нагрузки по ставке
-        norm = MONTHLY_NORM_HOURS.get(emp.rate, 160) * data.settings.overwork_factor
-        if hours_used.get(emp.id, 0) + SHIFT_HOURS.get(code, 0) > norm:
+        prev_code = grid.get((emp.id, dnum - 1))
+        nxt_code = grid.get((emp.id, dnum + 1))
+        if code == "Н":
+            # суточное дежурство: предыдущий и следующий дни должны быть
+            # свободны (24 ч работы + обязательный день отдыха).
+            # Исключение — «канун» собственного слота ротации: этот день
+            # зарезервирован за нами и дневные смены в него не ставятся.
+            if prev_code or (nxt_code and not is_eve(dnum + 1)):
+                return False
+        else:
+            # обычную смену нельзя ставить ни до, ни после суточного дежурства
+            if prev_code == "Н" or nxt_code == "Н":
+                return False
+            # и нельзя занимать канун предстоящего дежурства этого сотрудника
+            if is_eve(dnum + 1):
+                return False
+        if hours_used[emp.id] + SHIFT_HOURS.get(code, 0) > norm_of(emp):
             return False
         return True
 
-    def priority(emp: Employee, code: str) -> tuple:
-        """Меньше значение — выше приоритет. Равномерная нагрузка относительно ставки."""
-        norm = MONTHLY_NORM_HOURS.get(emp.rate, 160)
-        load = hours_used.get(emp.id, 0) / norm
-        return (load, shifts_used.get(emp.id, 0), emp.id)
+    def assign(emp: Employee, dnum: int, code: str) -> None:
+        grid[(emp.id, dnum)] = code
+        hours_used[emp.id] += SHIFT_HOURS[code]
+        shifts_used[emp.id] += 1
 
     by_prof: dict[str, list[Employee]] = {}
     for e in employees:
         by_prof.setdefault(e.profession, []).append(e)
 
-    for idx, day in enumerate(days):
-        dnum = day.day
-        need = needs[dnum]
-        for prof in need.day_need:
-            pool = by_prof.get(prof, [])
-            # --- сначала планируем суточные дежурства (они покрывают и день, и ночь)
-            n_night = need.night_need.get(prof, 0)
-            # уже стоят Н в этот день?
-            already_n = sum(1 for e in pool if grid.get((e.id, dnum)) == "Н")
-            candidates = sorted([e for e in pool if available(e, dnum, "Н")],
-                                key=lambda e: priority(e, "Н"))
-            while already_n < n_night and candidates:
-                emp = candidates.pop(0)
-                _assign(grid, hours_used, shifts_used, last_night,
-                        emp, dnum, "Н", locked)
-                already_n += 1
-                # после Н нельзя следующий день — это учтёт available()
-            # --- затем дневное покрытие (Д или В чередуются)
-            n_day = need.day_need.get(prof, 0)
-            already_d = sum(1 for e in pool
-                            if grid.get((e.id, dnum)) in ("Д", "В", "С", "Н"))
-            cand_day = sorted([e for e in pool
-                               if available(e, dnum, "Д") or available(e, dnum, "В")],
-                              key=lambda e: min(priority(e, "Д"), priority(e, "В")))
-            while already_d < n_day and cand_day:
-                emp = cand_day.pop(0)
-                # чередуем Д/В по последнему дню сотрудника
-                prev = grid.get((emp.id, dnum - 1))
-                code = "В" if prev == "Д" and available(emp, dnum, "В") else "Д"
-                if not available(emp, dnum, code):
-                    alt = "В" if code == "Д" else "Д"
-                    if available(emp, dnum, alt):
-                        code = alt
-                    else:
-                        continue
-                _assign(grid, hours_used, shifts_used, last_night,
-                        emp, dnum, code, locked)
-                already_d += 1
-            # --- фиксируем непокрытие
-            if already_n < n_night:
-                warnings.append(
-                    f"{day.strftime('%d.%m')}: не удалось обеспечить ночное дежурство "
-                    f"({prof}): требуется {n_night}, назначено {already_n}.")
-            if already_d < n_day:
-                warnings.append(
-                    f"{day.strftime('%d.%m')}: не удалось обеспечить дневное покрытие "
-                    f"({prof}): требуется {n_day}, назначено {already_d}.")
+    # Слоты ротации суточных дежурств: для каждой профессии с ночной
+    # потребностью n_nightcandidate-сотрудники (допуск к Н + наркотики)
+    # занимают циклические слоты; день d — «слотовый» для сотрудника с
+    # номером s, если (d-1-s) % (2*n_night) == 0. В слотовый день сотрудник
+    # отдыхает накануне дежурства — дневные смены ему не ставятся.
+    slot_info: dict[int, tuple[int, int]] = {}   # emp_id -> (slot, step)
+    for prof, need in demand.items():
+        n_night = int(need.get("night", 0))
+        if n_night <= 0:
+            continue
+        pool = [e for e in by_prof.get(prof, [])
+                if "Н" in e.allowed_shift_codes() and e.narcotics_access]
+        step = 2 * n_night
+        for i, e in enumerate(pool):
+            slot_info[e.id] = (i, step)
 
-    # записываем сетку обратно в данные (заблокированные не трогаем)
+    # ================= ПРОХОД 1: суточные дежурства (Н) =====================
+    # Дежурство Н покрывает и день, и ночь. После Н обязателен день отдыха,
+    # поэтому один сотрудник может вести дежурства не чаще одного раза в два
+    # дня. Потребность n_night в сутки закрывается ротацией сотрудников со
+    # сдвигом старта; если людей не хватает — выдаём предупреждение и
+    # максимально заполняем график.
+    for prof, need in demand.items():
+        n_night = int(need.get("night", 0))
+        if n_night <= 0:
+            continue
+        pool = [e for e in by_prof.get(prof, [])
+                if "Н" in e.allowed_shift_codes() and e.narcotics_access]
+        if not pool:
+            note(f"({prof}): нет сотрудников с допуском к наркотическим "
+                 "средствам и правом на суточные дежурства — ночное покрытие "
+                 "обеспечить некому.")
+            continue
+        short_days = 0
+        duty_count: dict[int, int] = {e.id: 0 for e in pool}
+        # Ротация: сотрудник дежурит не чаще одного раза в 2*n_night дней,
+        # старт каждого смещён на его порядковый номер — так закрываются все
+        # сутки месяца. В «слотовые» дни профессии дневные смены не ставятся
+        # (см. pass 2), поэтому соседние с дежурством дни остаются свободными.
+        step = 2 * n_night
+        slot_of = {e.id: i for i, e in enumerate(pool)}
+        for dnum in range(1, ndays + 1):
+            # в этот день дежурят сотрудники, чей слот приходится на канун
+            ideal = [e for e in pool
+                     if (dnum - slot_of[e.id]) % step == 0
+                     and can_take(e, dnum, "Н")]
+            ideal.sort(key=lambda e: (duty_count[e.id], load_ratio(e), e.id))
+            chosen = ideal[:n_night]
+            for emp in chosen:
+                assign(emp, dnum, "Н")
+                duty_count[emp.id] += 1
+            already = len(chosen)
+            if already < n_night:
+                # добора нет? пробуем любого доступного (сбой графика лучше
+                # пустой ночи), но это может стоить следующего дежурства
+                extra = [e for e in pool if e not in chosen
+                         and can_take(e, dnum, "Н")]
+                extra.sort(key=lambda e: (duty_count[e.id], load_ratio(e), e.id))
+                while already < n_night and extra:
+                    emp = extra.pop(0)
+                    assign(emp, dnum, "Н")
+                    duty_count[emp.id] += 1
+                    already += 1
+            if already < n_night:
+                short_days += 1
+                note(f"{days[dnum-1].strftime('%d.%m')}: не удалось обеспечить "
+                     f"ночное дежурство ({prof}): требуется {n_night}, "
+                     f"назначено {already}.")
+        min_pool = 2 * n_night
+        if short_days and len(pool) < min_pool:
+            note(f"({prof}): для круглосуточного покрытия не хватает сотрудников "
+                 f"— нужно минимум {min_pool} с допуском к суточным дежурствам, "
+                 f"доступно {len(pool)}.")
+
+    # ================= ПРОХОД 2: дневное покрытие (Д/В/С) ====================
+    for prof, need in demand.items():
+        n_day = int(need.get("day", 0))
+        if n_day <= 0:
+            continue
+        pool = by_prof.get(prof, [])
+        for dnum in range(1, ndays + 1):
+            # Н уже покрывает и дневное присутствие
+            already = sum(1 for e in pool if grid.get((e.id, dnum)))
+
+            cand = [e for e in pool
+                    if can_take(e, dnum, "Д") or can_take(e, dnum, "В")
+                    or can_take(e, dnum, "С")]
+            cand.sort(key=lambda e: (load_ratio(e), shifts_used[e.id], e.id))
+            while already < n_day and cand:
+                emp = cand.pop(0)
+                prev_code = grid.get((emp.id, dnum - 1))
+                order = ["Д", "В", "С"]
+                if prev_code == "Д":
+                    order = ["В", "Д", "С"]
+                elif emp.rate in (0.5, 0.75) and load_ratio(emp) > 0.7:
+                    order = ["С", "Д", "В"]
+                chosen = next((c for c in order if can_take(emp, dnum, c)), None)
+                if chosen is None:
+                    continue
+                assign(emp, dnum, chosen)
+                already += 1
+            if already < n_day:
+                note(f"{days[dnum-1].strftime('%d.%m')}: не удалось обеспечить "
+                     f"дневное покрытие ({prof}): требуется {n_day}, "
+                     f"назначено {already}.")
+
+    # ================= запись результата ======================================
     for (eid, dnum), code in grid.items():
         if (eid, dnum) in locked:
             continue
         data.set_cell(ym, eid, dnum, code, locked=False)
+    for (eid, dnum), code in locked.items():
+        data.set_cell(ym, eid, dnum, code, locked=True)
 
     return warnings
-
-
-def _assign(grid, hours_used, shifts_used, last_night,
-            emp: Employee, dnum: int, code: str,
-            locked: dict[tuple[int, int], str]) -> None:
-    grid[(emp.id, dnum)] = code
-    hours_used[emp.id] = hours_used.get(emp.id, 0) + SHIFT_HOURS.get(code, 0)
-    shifts_used[emp.id] = shifts_used.get(emp.id, 0) + 1
-    if code == "Н":
-        last_night[emp.id] = dnum + 1
-        # день после дежурства должен быть свободен (ручные — не трогаем)
-        nxt = (emp.id, dnum + 1)
-        if nxt not in locked:
-            grid.pop(nxt, None)
 
 
 def employee_summary(data: ProjectData, ym: str) -> list[dict]:

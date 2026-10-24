@@ -149,7 +149,7 @@ class Employee:
     profession: str = "врач"                # врач / медсестра/медбрат / санитар
     position: str = ""                      # должность (текст)
     external_part_time: bool = False        # внешнее совместительство
-    narcotics_access: bool = False          # допуск к наркотическим/сильнодействующим
+    narcotics_access: bool = True           # допуск к наркотическим/сильнодействующим
     day_only: bool = False                  # только дневная работа
     no_duty: bool = False                   # исключение суточных дежурств
     rate: float = 1.0                       # 0.5 / 0.75 / 1.0 / 1.5
@@ -179,7 +179,7 @@ class Employee:
             profession=d.get("profession", "врач"),
             position=d.get("position", ""),
             external_part_time=bool(d.get("external_part_time", False)),
-            narcotics_access=bool(d.get("narcotics_access", False)),
+            narcotics_access=bool(d.get("narcotics_access", True)),
             day_only=bool(d.get("day_only", False)),
             no_duty=bool(d.get("no_duty", False)),
             rate=float(d.get("rate", 1.0)),

@@ -17,44 +17,108 @@ from datetime import date, datetime, timedelta
 
 APP_NAME = "ShiftScheduler"
 APP_TITLE = "График работы отделения"
-APP_VERSION = "0.1.alpha"
+APP_VERSION = "0.2.alpha"
 APP_COPYRIGHT = (
     "График работы отделения. Copyright (c) CoScore Uninc., 2026. "
     f"Версия {APP_VERSION}"
 )
 
-SCHEMA_VERSION = 1
+#: Название больницы по умолчанию (подставляется мастером настройки;
+#: в пустом проекте используется значение ниже)
+DEFAULT_HOSPITAL_NAME = 'ГБУЗ РК "Республиканская больница им. В.А. Баранова"'
+DEFAULT_DEPARTMENT_NAME = "Нейрохирургическое отделение"
+
+SCHEMA_VERSION = 2
 
 # ---------------------------------------------------------------------------
 # Справочники
 # ---------------------------------------------------------------------------
 
-PROFESSIONS = ("врач", "медсестра/медбрат", "санитар")
-PROFESSION_SHORT = {"врач": "Вр", "медсестра/медбрат": "МС", "санитар": "Сн"}
+#: Профессии — неизменяемые константы (ТЗ v0.2, п. 2.1)
+PROFESSIONS = ("врач", "медсестра/медбрат", "санитар", "буфетчик")
+PROFESSION_SHORT = {"врач": "Вр", "медсестра/медбрат": "МС",
+                    "санитар": "Сн", "буфетчик": "Бф"}
 
 RATE_CHOICES = (0.5, 0.75, 1.0, 1.5)
+SECONDARY_RATE_CHOICES = (0.25, 0.5)
 
-SHIFT_TYPES = ("Д", "В", "Н", "С")
-#: Код -> человекочитаемое название смены
-SHIFT_NAMES = {
-    "Д": "Дневная смена (12 ч)",
-    "В": "Вечерняя смена (12 ч)",
-    "Н": "Дежурство суточное (24 ч)",
-    "С": "Сокращённая дневная смена (6 ч)",
-}
-#: Код -> длительность в часах
-SHIFT_HOURS = {"Д": 12, "В": 12, "Н": 24, "С": 6}
+# ---------------------------------------------------------------------------
+# Шаблоны смен (ТЗ v0.2, п. 4.1)
+# ---------------------------------------------------------------------------
 
-#: Ограничения по ставке: максимально допустимые типы смен
-_ALLOWED_SHIFTS_BY_RATE = {
-    0.5: ("Д", "В", "С"),
-    0.75: ("Д", "В", "С"),
-    1.0: ("Д", "В", "Н", "С"),
-    1.5: ("Д", "В", "Н", "С"),
-}
+#: slot_template: 'day' — дневные (основные), 'combined' — парные совмещения,
+#'duty' — дежурства
+SHIFT_SLOT_DAY = "day"
+SHIFT_SLOT_COMBINED = "combined"
+SHIFT_SLOT_DUTY = "duty"
 
-#: Ориентировочная месячная норма часов по ставке (5-дневная рабочая неделя)
-MONTHLY_NORM_HOURS = {0.5: 80, 0.75: 120, 1.0: 160, 1.5: 240}
+
+@dataclass
+class ShiftTemplate:
+    id: int
+    code: str                       # 1–4 символа, уникален
+    name: str = ""
+    start: str = "08:00"            # 'ЧЧ:ММ'
+    end: str = "15:42"              # 'ЧЧ:ММ'; для ночных — конец следующего дня
+    hours: float = 7.2              # рабочие часы (без обеда)
+    lunch: float = 0.0              # обед, ч (0 — без обеда)
+    purpose: str = SHIFT_SLOT_DAY   # 'day' | 'combined' | 'duty'
+    overnight: bool = False         # смена захватывает следующий день
+    covers_night: bool = False      # засчитывается в ночное покрытие
+    shortenable: bool = True        # сокращается в предпраздничные дни
+    built_in: bool = False          # предустановленный (нельзя удалить)
+    active: bool = True
+
+    def to_dict(self) -> dict:
+        return {k: getattr(self, k) for k in self.__dataclass_fields__}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "ShiftTemplate":
+        known = {k: d[k] for k in cls.__dataclass_fields__ if k in d}
+        return cls(**known)
+
+    @property
+    def kind(self) -> str:
+        """'day' | 'combined' | 'duty' — категория шаблона."""
+        return self.purpose
+
+
+def default_shift_templates(start_id: int = 1) -> list["ShiftTemplate"]:
+    """Предустановленные шаблоны смен (ТЗ v0.2, таблица п. 4.1)."""
+    rows = [
+        # код, название, начало, конец, ч, обед, назначение, overnight,
+        # covers_night, shortenable
+        ("Д1", "Дневная, 1 ставка", "08:00", "15:42", 7.2, 0.5,
+         SHIFT_SLOT_DAY, False, False, True),
+        ("Д0.75", "Дневная, 0.75", "08:00", "13:54", 5.4, 0.5,
+         SHIFT_SLOT_DAY, False, False, True),
+        ("Д0.5", "Дневная, 0.5 (приходящий)", "15:42", "19:18", 3.6, 0.0,
+         SHIFT_SLOT_DAY, False, False, True),
+        ("С0.5", "Совм. 0.5", "15:42", "19:18", 3.6, 0.0,
+         SHIFT_SLOT_COMBINED, False, False, True),
+        ("С0.25", "Совм. 0.25", "15:42", "17:30", 1.8, 0.0,
+         SHIFT_SLOT_COMBINED, False, False, True),
+        ("ПД", "Полусутки день", "08:00", "20:00", 12.0, 0.0,
+         SHIFT_SLOT_DUTY, False, False, False),
+        ("ПН", "Полусутки ночь", "20:00", "08:00", 12.0, 0.0,
+         SHIFT_SLOT_DUTY, True, True, False),
+        ("С24", "Сутки", "08:00", "08:00", 24.0, 0.0,
+         SHIFT_SLOT_DUTY, True, True, False),
+        ("В16", "16 часов", "08:00", "24:00", 16.0, 0.0,
+         SHIFT_SLOT_DUTY, True, False, False),
+    ]
+    return [ShiftTemplate(id=start_id + i, code=c, name=n, start=s, end=e,
+                          hours=h, lunch=l, purpose=p, overnight=ov,
+                          covers_night=cn, shortenable=sh,
+                          built_in=True, active=True)
+            for i, (c, n, s, e, h, l, p, ov, cn, sh) in enumerate(rows)]
+
+
+#: Устаревшие коды смен v0.1 -> коды шаблонов v0.2 (для миграции графиков)
+LEGACY_SHIFT_MAP = {"Д": "Д1", "В": "ПД", "Н": "С24", "С": "Д0.5"}
+
+#: Максимально допустимые суммарные часы одной смены (для ручной проверки)
+MAX_SHIFT_HOURS = 24.0
 
 #: Максимальное число смен в сутки у одного сотрудника (сутки после дежурства - отдых)
 MAX_WORK_DAYS_PER_48H = 2
@@ -81,7 +145,134 @@ def default_demand() -> dict:
         "врач": {"day": 2, "night": 1},
         "медсестра/медбрат": {"day": 2, "night": 1},
         "санитар": {"day": 1, "night": 0},
+        "буфетчик": {"day": 1, "night": 0},
     }
+
+
+# ---------------------------------------------------------------------------
+# Справочник должностей (ТЗ v0.2, п. 2.2)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Position:
+    id: int
+    name: str                       # уникально в справочнике
+    profession: str                 # одна из четырёх профессий
+    is_default: bool = False        # должность по умолчанию для своей профессии
+    can_do_shifts: bool = False     # разрешены ли суточные дежурства
+    active: bool = True
+
+    def to_dict(self) -> dict:
+        return {k: getattr(self, k) for k in self.__dataclass_fields__}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Position":
+        known = {k: d[k] for k in cls.__dataclass_fields__ if k in d}
+        return cls(**known)
+
+
+#: Предустановленный справочник должностей нейрохирургического отделения:
+#: (название, профессия, по умолчанию, дежурства)
+DEFAULT_POSITIONS_TABLE = [
+    ("врач-нейрохирург", "врач", True, True),
+    ("заведующий отделением", "врач", False, True),
+    ("врач-офтальмолог (внеш. совместительство)", "врач", False, False),
+    ("врач-психиатр (внеш. совместительство)", "врач", False, False),
+    ("медсестра процедурной", "медсестра/медбрат", False, False),
+    ("медсестра перевязочной", "медсестра/медбрат", False, False),
+    ("медсестра палатная", "медсестра/медбрат", True, True),
+    ("старшая медсестра", "медсестра/медбрат", False, False),
+    ("санитарка палатная", "санитар", True, True),
+    ("санитарка процедурной", "санитар", False, False),
+    ("санитарка перевязочной", "санитар", False, False),
+    ("буфетчик", "буфетчик", True, False),
+]
+
+
+def default_positions(start_id: int = 1) -> list["Position"]:
+    """Предустановленный справочник должностей (заполняется мастером)."""
+    return [Position(id=start_id + i, name=n, profession=p,
+                     is_default=dflt, can_do_shifts=shifts, active=True)
+            for i, (n, p, dflt, shifts) in enumerate(DEFAULT_POSITIONS_TABLE)]
+
+
+# ---------------------------------------------------------------------------
+# Производственный календарь (ТЗ v0.2, п. 2.3)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class YearCalendar:
+    year: int
+    holidays: list[date] = field(default_factory=list)                  # нерабочие праздничные
+    pre_holiday_dates: list[date] = field(default_factory=list)         # рабочие предпраздничные
+    transferred_working_days: list[date] = field(default_factory=list)  # рабочие сб/вс
+    transferred_days_off: list[date] = field(default_factory=list)      # нерабочие будни (перенос)
+
+    def to_dict(self) -> dict:
+        return {
+            "year": self.year,
+            "holidays": [to_iso(d) for d in self.holidays],
+            "pre_holiday_dates": [to_iso(d) for d in self.pre_holiday_dates],
+            "transferred_working_days": [to_iso(d) for d in self.transferred_working_days],
+            "transferred_days_off": [to_iso(d) for d in self.transferred_days_off],
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "YearCalendar":
+        return cls(
+            year=int(d.get("year", 0)),
+            holidays=[from_iso(x) for x in d.get("holidays", [])],
+            pre_holiday_dates=[from_iso(x) for x in d.get("pre_holiday_dates", [])],
+            transferred_working_days=[from_iso(x) for x in d.get("transferred_working_days", [])],
+            transferred_days_off=[from_iso(x) for x in d.get("transferred_days_off", [])],
+        )
+
+
+def _jan_holidays(year: int) -> list[date]:
+    return [date(year, 1, d) for d in range(1, 9)]   # 1–8 января
+
+
+def default_production_calendar() -> dict[int, YearCalendar]:
+    """Стандартные календари 2026 и 2027 (ТЗ v0.2, п. 2.3).
+
+    Для остальных лет — пустой; пользователь заполняет на вкладке «Настройки».
+    """
+    c2026 = YearCalendar(
+        year=2026,
+        holidays=_jan_holidays(2026) + [
+            date(2026, 2, 23), date(2026, 3, 8), date(2026, 5, 1),
+            date(2026, 5, 9), date(2026, 6, 12), date(2026, 11, 4)],
+        pre_holiday_dates=[
+            date(2026, 4, 30), date(2026, 5, 8), date(2026, 6, 11),
+            date(2026, 11, 3)],
+    )
+    c2027 = YearCalendar(
+        year=2027,
+        holidays=_jan_holidays(2027) + [
+            date(2027, 2, 23), date(2027, 3, 8), date(2027, 5, 1),
+            date(2027, 5, 9), date(2027, 6, 12), date(2027, 11, 4)],
+        pre_holiday_dates=[
+            date(2027, 2, 20), date(2027, 4, 30), date(2027, 6, 11),
+            date(2027, 11, 3)],
+        transferred_working_days=[date(2027, 2, 20)],  # суббота работает
+        transferred_days_off=[date(2027, 2, 22)],      # понедельник отдыхает
+    )
+    return {2026: c2026, 2027: c2027}
+
+
+#: Стандартные праздники РФ (кнопка «Заполнить стандартными праздниками РФ»)
+RUSSIA_STANDARD_HOLIDAYS = [
+    (1, 1), (1, 2), (1, 3), (1, 4), (1, 5), (1, 6), (1, 7), (1, 8),
+    (2, 23), (3, 8), (5, 1), (5, 9), (6, 12), (11, 4),
+]
+
+
+def fill_standard_russian_holidays(cal: YearCalendar) -> None:
+    """Заполнить cal.holidays стандартными праздничными днями РФ."""
+    hs = [date(cal.year, m, d) for m, d in RUSSIA_STANDARD_HOLIDAYS]
+    merged = {d for d in cal.holidays if d.year == cal.year}
+    merged.update(hs)
+    cal.holidays = sorted(merged)
 
 
 # ---------------------------------------------------------------------------
@@ -96,6 +287,56 @@ def from_iso(s: str) -> date:
     if isinstance(s, date):
         return s
     return datetime.strptime(s[:10], "%Y-%m-%d").date()
+
+
+# ---------------------------------------------------------------------------
+# Время смен (ТЗ v0.2, пп. 4.1–4.2)
+# ---------------------------------------------------------------------------
+
+def parse_hhmm(s: str) -> int | None:
+    """'ЧЧ:ММ' -> минуты от начала суток; '24:00' допустимо."""
+    try:
+        hh, mm = str(s).strip().split(":")
+        h, m = int(hh), int(mm)
+    except (ValueError, AttributeError):
+        return None
+    if not (0 <= h <= 24 and 0 <= m <= 59):
+        return None
+    if h == 24 and m != 0:
+        return None
+    return h * 60 + m
+
+
+def fmt_hhmm(minutes: int) -> str:
+    minutes %= 24 * 60
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def shift_time_range(tpl: "ShiftTemplate", trim_hours: float = 0.0) -> tuple[str, str]:
+    """Отображаемые (начало, конец) шаблона с учётом предпраздничного
+    сокращения: начало фиксировано, конец сдвигается раньше (п. 4.2)."""
+    start = parse_hhmm(tpl.start)
+    end = parse_hhmm(tpl.end)
+    if start is None or end is None:
+        return tpl.start, tpl.end
+    e = end - int(round(trim_hours * 60))
+    if e < start:                     # защита от некорректных данных
+        e = start
+    return fmt_hhmm(start), fmt_hhmm(e)
+
+
+def template_trim_hours(tpl: "ShiftTemplate") -> float:
+    """Величина предпраздничного сокращения шаблона в ЧАСАХ (п. 4.2):
+    1.0 ч при ставке 1.0, 0.75 — при 0.75, 0.5 — при 0.5, 0.25 — при 0.25;
+    для произвольных шаблонов — пропорционально hours/7.2.
+    Дежурства (shortenable=False) не сокращаются — 0."""
+    if not tpl.shortenable:
+        return 0.0
+    h = float(tpl.hours)
+    for ref, tr in ((7.2, 1.0), (5.4, 0.75), (3.6, 0.5), (1.8, 0.25)):
+        if abs(h - ref) < 1e-6:
+            return tr
+    return round(h / 7.2, 2)
 
 
 def month_range(year: int, month: int) -> list[date]:
@@ -143,16 +384,21 @@ class Period:
 
 @dataclass
 class Employee:
-    """Базовая карточка сотрудника (п. 3.1.1 ТЗ)."""
+    """Карточка сотрудника (ТЗ v0.1 п. 3.1.1 + дельта ТЗ v0.2 п. 2.5)."""
     id: int
     name: str = ""                          # ФИО
-    profession: str = "врач"                # врач / медсестра/медбрат / санитар
-    position: str = ""                      # должность (текст)
+    profession: str = "врач"                # врач / медсестра/медбрат / санитар / буфетчик
+    position: str = ""                      # должность (текст; legacy v1)
+    position_id: int | None = None          # ссылка на справочник Position (v2)
     external_part_time: bool = False        # внешнее совместительство
     narcotics_access: bool = True           # допуск к наркотическим/сильнодействующим
     day_only: bool = False                  # только дневная работа
     no_duty: bool = False                   # исключение суточных дежурств
-    rate: float = 1.0                       # 0.5 / 0.75 / 1.0 / 1.5
+    rate: float = 1.0                       # 0.5 / 0.75 / 1.0 / 1.5 (основная)
+    internal_part_time: bool = False        # внутреннее совместительство
+    secondary_position_id: int | None = None
+    secondary_rate: float | None = None     # 0.25 или 0.5
+    can_do_shifts_override: bool | None = None  # None = наследовать от должности
     hired_from: date | None = None          # дата приёма (если не с начала работы отдела)
     fired_from: date | None = None          # дата увольнения (первый нерабочий день)
     active: bool = True                     # сотрудник учтён в графике
@@ -162,10 +408,15 @@ class Employee:
         return {
             "id": self.id, "name": self.name, "profession": self.profession,
             "position": self.position,
+            "position_id": self.position_id,
             "external_part_time": self.external_part_time,
             "narcotics_access": self.narcotics_access,
             "day_only": self.day_only, "no_duty": self.no_duty,
             "rate": self.rate,
+            "internal_part_time": self.internal_part_time,
+            "secondary_position_id": self.secondary_position_id,
+            "secondary_rate": self.secondary_rate,
+            "can_do_shifts_override": self.can_do_shifts_override,
             "hired_from": to_iso(self.hired_from) if self.hired_from else None,
             "fired_from": to_iso(self.fired_from) if self.fired_from else None,
             "active": self.active,
@@ -178,11 +429,17 @@ class Employee:
             id=int(d["id"]), name=d.get("name", ""),
             profession=d.get("profession", "врач"),
             position=d.get("position", ""),
+            position_id=d.get("position_id"),
             external_part_time=bool(d.get("external_part_time", False)),
             narcotics_access=bool(d.get("narcotics_access", True)),
             day_only=bool(d.get("day_only", False)),
             no_duty=bool(d.get("no_duty", False)),
             rate=float(d.get("rate", 1.0)),
+            internal_part_time=bool(d.get("internal_part_time", False)),
+            secondary_position_id=d.get("secondary_position_id"),
+            secondary_rate=(float(d["secondary_rate"])
+                            if d.get("secondary_rate") is not None else None),
+            can_do_shifts_override=d.get("can_do_shifts_override"),
             hired_from=from_iso(d["hired_from"]) if d.get("hired_from") else None,
             fired_from=from_iso(d["fired_from"]) if d.get("fired_from") else None,
             active=bool(d.get("active", True)),
@@ -190,14 +447,79 @@ class Employee:
         )
 
     # ---- вспомогательное ----------------------------------------------------
-    def allowed_shift_codes(self) -> tuple[str, ...]:
-        """Типы смен, допустимые для сотрудника по базовым настройкам."""
-        codes = set(_ALLOWED_SHIFTS_BY_RATE.get(self.rate, ("Д", "В", "С")))
-        if self.day_only or self.no_duty:
-            codes.discard("Н")
-        if self.day_only:
-            codes.discard("В")
-        return tuple(c for c in SHIFT_TYPES if c in codes)
+    def total_rate(self) -> float:
+        """Суммарная ставка: основная + внутреннее совместительство."""
+        r = float(self.rate or 0)
+        if self.internal_part_time and self.secondary_rate:
+            r += float(self.secondary_rate)
+        return r
+
+    def allowed_day_codes(self, data: ProjectData) -> tuple[str, ...]:
+        """Коды дневных шаблонов смен, доступных как основная смена."""
+        codes: list[str] = []
+        for t in data.shift_templates():
+            if not t.active or t.purpose != SHIFT_SLOT_DAY:
+                continue
+            if t.hours >= 6.0 and self.rate in (1.0, 1.5):
+                codes.append(t.code)
+            elif abs(t.hours - 5.4) < 1e-6 and self.rate == 0.75:
+                codes.append(t.code)
+            elif abs(t.hours - 3.6) < 1e-6 and self.rate == 0.5:
+                codes.append(t.code)
+        return tuple(codes)
+
+    def combined_code(self, data: ProjectData) -> str | None:
+        """Парный шаблон совмещения для secondary_rate (С0.5 / С0.25)."""
+        want = {0.5: "С0.5", 0.25: "С0.25"}.get(float(self.secondary_rate or 0))
+        if want is None:
+            return None
+        for t in data.shift_templates():
+            if t.active and t.code == want:
+                return t.code
+        return None
+
+    def duty_codes(self, data: ProjectData) -> tuple[str, ...]:
+        """Коды дежурств, доступные сотруднику (право по должности/override,
+        допуск к наркотикам, ограничения режима работы)."""
+        if not self.can_do_shifts(data):
+            return ()
+        if not self.narcotics_access:
+            return ()
+        codes = []
+        for t in data.shift_templates():
+            if not t.active or t.purpose != SHIFT_SLOT_DUTY:
+                continue
+            if self.day_only and t.covers_night:
+                continue
+            if self.no_duty and t.hours >= 24 - 1e-9:
+                continue
+            codes.append(t.code)
+        return tuple(codes)
+
+    def can_do_shifts(self, data: ProjectData) -> bool:
+        """Право на дежурства: override важнее должности; no_duty запрещает всё."""
+        if self.no_duty:
+            return False
+        if self.can_do_shifts_override is not None:
+            return bool(self.can_do_shifts_override)
+        pos = data.position_by_id(self.position_id)
+        return bool(pos and pos.can_do_shifts)
+
+    def allowed_shift_codes(self, data: ProjectData) -> tuple[str, ...]:
+        """Все коды смен, допустимые сотруднику (дневные + дежурства)."""
+        return tuple(list(self.allowed_day_codes(data)) + list(self.duty_codes(data)))
+
+    def shift_hours(self, data: ProjectData, code: str,
+                    day: date | None = None) -> float:
+        """Часы смены по шаблону; на предпраздничном рабочем дне сокращённые
+        шаблоны уменьшаются на величину своей ставки (ТЗ v0.2, п. 4.2)."""
+        tpl = data.shift_by_code(code)
+        if tpl is None:
+            return 0.0
+        h = float(tpl.hours)
+        if day is not None and tpl.shortenable and is_pre_holiday_date(data, day):
+            h -= _trim_for_rate(data, tpl)
+        return max(h, 0.0)
 
     def can_work_on(self, day: date) -> bool:
         """Работает ли сотрудник в этот день (учёт приёма/увольнения/активности)."""
@@ -221,18 +543,49 @@ class Employee:
         return STATUS_OK
 
 
+def _trim_for_rate(data: ProjectData, tpl: ShiftTemplate) -> float:
+    """Величина предпраздничного сокращения шаблона в часах (см. п. 4.2)."""
+    return template_trim_hours(tpl)
+
+
+def is_pre_holiday_date(data: ProjectData, d: date) -> bool:
+    """Предпраздничный рабочий день по производственному календарю года."""
+    cal = data.settings.production_calendar.get(d.year)
+    if cal is None:
+        return False
+    if d not in cal.pre_holiday_dates:
+        return False
+    # должен попадать в рабочие дни (не праздник, не перенесённый выходной)
+    if d in cal.holidays or d in cal.transferred_days_off:
+        return False
+    return True
+
+
 @dataclass
 class Settings:
-    """Настройки формирования графика (п. 3.1.4)."""
+    """Настройки формирования графика (п. 3.1.4 ТЗ v0.1 + п. 2.4 ТЗ v0.2)."""
     department_name: str = "Терапевтическое отделение"
+    #: название больницы для шапки экспорта (v0.2)
+    hospital_name: str = ""
     demand: dict = field(default_factory=default_demand)
     #: максимально допустимое пересечение месячной нормы часов (коэффициент)
     overwork_factor: float = 1.15
+    #: справочник должностей (редактируется пользователем)
+    positions: list["Position"] = field(default_factory=list)
+    #: редактируемый справочник шаблонов смен
+    shift_templates: list["ShiftTemplate"] = field(default_factory=list)
+    #: производственный календарь по годам
+    production_calendar: dict[int, "YearCalendar"] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {"department_name": self.department_name,
+                "hospital_name": self.hospital_name,
                 "demand": copy.deepcopy(self.demand),
-                "overwork_factor": self.overwork_factor}
+                "overwork_factor": self.overwork_factor,
+                "positions": [p.to_dict() for p in self.positions],
+                "shift_templates": [t.to_dict() for t in self.shift_templates],
+                "production_calendar": {str(y): c.to_dict()
+                                        for y, c in self.production_calendar.items()}}
 
     @classmethod
     def from_dict(cls, d: dict) -> "Settings":
@@ -241,9 +594,25 @@ class Settings:
             if prof in dem and isinstance(vals, dict):
                 dem[prof]["day"] = int(vals.get("day", dem[prof]["day"]))
                 dem[prof]["night"] = int(vals.get("night", dem[prof]["night"]))
+        cal: dict[int, YearCalendar] = {}
+        for y_s, cd in (d.get("production_calendar") or {}).items():
+            try:
+                y = int(y_s)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(cd, YearCalendar):
+                cal[y] = cd
+            elif isinstance(cd, dict):
+                cal[y] = YearCalendar.from_dict({**cd, "year": y})
         return cls(department_name=d.get("department_name", cls.department_name),
+                   hospital_name=str(d.get("hospital_name", "") or ""),
                    demand=dem,
-                   overwork_factor=float(d.get("overwork_factor", 1.15)))
+                   overwork_factor=float(d.get("overwork_factor", 1.15)),
+                   positions=[Position.from_dict(p)
+                              for p in (d.get("positions") or [])],
+                   shift_templates=[ShiftTemplate.from_dict(t)
+                                    for t in (d.get("shift_templates") or [])],
+                   production_calendar=cal)
 
 
 @dataclass
@@ -267,6 +636,138 @@ class ProjectData:
             if e.id == emp_id:
                 return e
         return None
+
+    # ---- справочники (ТЗ v0.2) ----------------------------------------------
+    def position_by_id(self, pos_id: int | None) -> Position | None:
+        if pos_id is None:
+            return None
+        for p in self.settings.positions:
+            if p.id == pos_id:
+                return p
+        return None
+
+    def positions_of(self, profession: str | None = None,
+                     active_only: bool = True) -> list[Position]:
+        out = []
+        for p in self.settings.positions:
+            if active_only and not p.active:
+                continue
+            if profession and p.profession != profession:
+                continue
+            out.append(p)
+        return out
+
+    def default_position(self, profession: str) -> Position | None:
+        """Должность по умолчанию для профессии (is_default), иначе первая активная."""
+        act = self.positions_of(profession)
+        for p in act:
+            if p.is_default:
+                return p
+        return act[0] if act else None
+
+    def find_position_by_name(self, name: str) -> Position | None:
+        n = (name or "").strip().lower()
+        for p in self.settings.positions:
+            if p.name.strip().lower() == n:
+                return p
+        return None
+
+    def ensure_positions_catalog(self) -> None:
+        """Если справочник должностей пуст — заполнить предустановленным."""
+        if not self.settings.positions:
+            self.settings.positions = default_positions(start_id=self.new_id())
+
+    def ensure_shift_templates(self) -> None:
+        """Если справочник шаблонов смен пуст — заполнить предустановленным."""
+        if not self.settings.shift_templates:
+            self.settings.shift_templates = default_shift_templates(
+                start_id=self.new_id())
+
+    def ensure_production_calendar(self) -> None:
+        """Если производственный календарь пуст — заполнить 2026/2027."""
+        if not self.settings.production_calendar:
+            self.settings.production_calendar = default_production_calendar()
+
+    def next_spare_id(self) -> int:
+        """Свободный id для элементов вне основного счётчика записей."""
+        used = {p.id for p in self.settings.positions}
+        used |= {t.id for t in self.settings.shift_templates}
+        nid = max(used, default=0) + 1
+        while nid in used or nid == self._next_id:
+            nid += 1
+        return nid
+
+    def shift_template_by_code(self, code: str) -> ShiftTemplate | None:
+        if not code:
+            return None
+        for t in self.settings.shift_templates:
+            if t.code == code:
+                return t
+        return None
+
+    def active_shift_templates(self) -> list[ShiftTemplate]:
+        return [t for t in self.settings.shift_templates if t.active]
+
+    #: алиасы, используемые модулями расчёта/GUI
+    shift_templates = active_shift_templates
+
+    def shift_by_code(self, code: str) -> ShiftTemplate | None:
+        """Активный шаблон по коду (или None)."""
+        t = self.shift_template_by_code(code)
+        return t if t is not None and t.active else None
+
+    def templates_for_slot(self, slot: str,
+                           emp: Employee | None = None) -> list[ShiftTemplate]:
+        """Допустимые шаблоны для слота ячейки ('main'/'sec') сотрудника."""
+        out = []
+        for t in self.active_shift_templates():
+            if slot == "sec":
+                if t.purpose != SHIFT_SLOT_COMBINED:
+                    continue
+                if emp is not None and emp.secondary_rate is not None:
+                    want = {0.5: "С0.5", 0.25: "С0.25"}.get(float(emp.secondary_rate))
+                    if want and t.code != want:
+                        continue
+            else:
+                if t.purpose == SHIFT_SLOT_COMBINED:
+                    continue
+                if t.purpose == SHIFT_SLOT_DUTY:
+                    if emp is not None and not emp.can_do_shifts(self):
+                        continue
+                    if emp is not None and not emp.narcotics_access:
+                        continue
+                    if emp is not None and emp.day_only and t.covers_night:
+                        continue
+                    if emp is not None and emp.no_duty and t.hours >= 24 - 1e-9:
+                        continue
+            out.append(t)
+        return out
+
+    # ---- строки графика (ТЗ v0.2, п. 4.3) ------------------------------------
+    def schedule_rows(self, ym: str | None = None) -> list[dict]:
+        """Строки таблицы графика для активных сотрудников.
+
+        Каждая строка: {"key": f"{emp_id}:{slot}", "emp": Employee,
+        "slot": 'main'|'sec', "label": подпись}
+        • без внутр. совместительства или при праве на дежурства — одна
+          объединённая строка;
+        • с внутр. совместительством без права на дежурства — две строки.
+        """
+        rows: list[dict] = []
+        for e in self.employees:
+            if not e.active:
+                continue
+            split = (e.internal_part_time and e.secondary_position_id is not None
+                     and not e.can_do_shifts(self))
+            if split:
+                rows.append({"key": f"{e.id}:main", "emp": e, "slot": "main",
+                             "label": f"{e.name} (осн.)"})
+                rows.append({"key": f"{e.id}:sec", "emp": e, "slot": "sec",
+                             "label": f"{e.name} (совм.)"})
+            else:
+                rows.append({"key": f"{e.id}:main", "emp": e, "slot": "main",
+                             "label": e.name})
+        return rows
 
     # ---- сериализация --------------------------------------------------------
     def to_dict(self) -> dict:
@@ -292,18 +793,30 @@ class ProjectData:
 
     # ---- график ---------------------------------------------------------------
     def month_cells(self, ym: str) -> dict[str, dict]:
-        """Ячейки графика за месяц 'YYYY-MM': ключ 'empId:DD' -> {'code','locked'}."""
+        """Ячейки графика за месяц 'YYYY-MM'.
+
+        Ключи (ТЗ v0.2, п. 4.3): 'empId:DD' — слот 'main';
+        'empId:DD:sec' — слот внутреннего совместительства.
+        """
         return self.schedules.setdefault(ym, {}).setdefault("cells", {})
 
-    def get_cell(self, ym: str, emp_id: int, day: int) -> tuple[str | None, bool]:
-        cell = self.month_cells(ym).get(f"{emp_id}:{day}")
+    @staticmethod
+    def _cell_key(emp_id: int, day: int, slot: str = "main") -> str:
+        if slot in (None, "", "main"):
+            return f"{emp_id}:{day}"
+        return f"{emp_id}:{day}:{slot}"
+
+    def get_cell(self, ym: str, emp_id: int, day: int,
+                 slot: str = "main") -> tuple[str | None, bool]:
+        cell = self.month_cells(ym).get(self._cell_key(emp_id, day, slot))
         if not cell or not cell.get("code"):
             return None, False
         return cell["code"], bool(cell.get("locked", False))
 
     def set_cell(self, ym: str, emp_id: int, day: int,
-                 code: str | None, locked: bool = False) -> None:
-        key = f"{emp_id}:{day}"
+                 code: str | None, locked: bool = False,
+                 slot: str = "main") -> None:
+        key = self._cell_key(emp_id, day, slot)
         cells = self.month_cells(ym)
         if code is None:
             cells.pop(key, None)

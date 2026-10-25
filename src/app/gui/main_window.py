@@ -142,7 +142,7 @@ class MainWindow(tk.Tk):
             if not silent:
                 self._set_status()
             return True
-        except OSError as exc:
+        except (OSError, TypeError, ValueError) as exc:
             messagebox.showerror("Ошибка сохранения",
                                  f"Не удалось сохранить данные: {exc}", parent=self)
             return False

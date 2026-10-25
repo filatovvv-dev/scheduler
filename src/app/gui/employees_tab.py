@@ -249,6 +249,15 @@ class EmployeeForm(ttk.LabelFrame):
             ttk.Button(bar, text="Применить правки", command=on_apply).pack()
 
         self._widgets = [w for w in grid.winfo_children()]
+        # запоминаем исходные состояния, чтобы set_enabled(True) не снимал
+        # "readonly" с комбобоксов (замечание P1.2)
+        self._initial_states: dict = {}
+        for w in self._widgets:
+            try:
+                if "state" in w.keys():
+                    self._initial_states[w] = str(w.cget("state"))
+            except tk.TclError:
+                pass
 
     # ---- справочник должностей ------------------------------------------
     def _positions_for_profession(self):
@@ -311,15 +320,18 @@ class EmployeeForm(ttk.LabelFrame):
         self.cmb_sec_rate.configure(state=st)
 
     def set_enabled(self, enabled: bool):
-        state = "normal" if enabled else "disabled"
         for w in self._widgets:
             try:
-                w.configure(state=state)
+                if enabled:
+                    w.configure(state=self._initial_states.get(w, "normal"))
+                else:
+                    w.configure(state="disabled")
             except tk.TclError:
                 pass
         if enabled:
+            # служебные комбобоксы могли быть переопределены в _toggle_internal
             self.cmb_rate.configure(state="readonly")
-            # combobox профессии остаётся readonly
+            self._toggle_internal()
         else:
             self.cmb_rate.configure(state="disabled")
 

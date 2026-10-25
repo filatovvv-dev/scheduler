@@ -452,6 +452,8 @@ class Employee:
     def to_dict(self) -> dict:
         d = {k: getattr(self, k) for k in self.__dataclass_fields__}
         d["periods"] = [p.to_dict() for p in self.periods]
+        d["hired_from"] = to_iso(self.hired_from) if self.hired_from else None
+        d["fired_from"] = to_iso(self.fired_from) if self.fired_from else None
         return d
 
     @classmethod
@@ -1074,8 +1076,8 @@ class Storage:
                 # откат: исходный файл не тронут (копия уже сделана),
                 # данные остаются в формате v1
                 try:
-                    restored = ProjectData.from_dict(json.load(
-                        open(backup, "r", encoding="utf-8")))
+                    with open(backup, "r", encoding="utf-8") as bf:
+                        restored = ProjectData.from_dict(json.load(bf))
                 except Exception:      # noqa: BLE001
                     restored = None
                 msg = (f"Обновление данных до версии 0.2 не выполнено: {exc}\n\n"

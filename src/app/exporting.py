@@ -104,10 +104,16 @@ def export_xlsx(data: ProjectData, ym: str, path: str) -> None:
 
     # Заголовок: больница (если заполнена) над отделением (п. 6.6)
     titles = _title_lines(data, ym)
-    fonts = [Font(bold=True, size=12), Font(bold=True, size=14), Font(bold=True, size=12)]
+    if len(titles) == 3:
+        fonts = [Font(bold=True, size=12),   # больница
+                 Font(bold=True, size=14),   # отделение
+                 Font(bold=True, size=12)]   # месяц
+    else:
+        fonts = [Font(bold=True, size=14),   # отделение
+                 Font(bold=True, size=12)]   # месяц
     for i, t in enumerate(titles):
         c = ws.cell(1 + i, 1, t)
-        c.font = fonts[min(i + (1 if len(titles) == 3 else 0), 2)]
+        c.font = fonts[i]
         ws.merge_cells(start_row=1 + i, start_column=1,
                        end_row=1 + i, end_column=ncols)
     base = len(titles)
@@ -137,8 +143,6 @@ def export_xlsx(data: ProjectData, ym: str, path: str) -> None:
 
     # Строки графика: сотрудник × слот; сводка — на уровне сотрудника
     summary = {s["id"]: s for s in employee_summary(data, ym)}
-    seen_hours = set()
-    row_i = 0
     for ri, rowdef in enumerate(rows):
         emp: Employee = rowdef["emp"]
         slot = rowdef["slot"]
@@ -178,8 +182,6 @@ def export_xlsx(data: ProjectData, ym: str, path: str) -> None:
         nrm = ws.cell(row, 5 + len(days) + 2,
                       s.get("norm_hours", "") if first_row_of_emp else "")
         nrm.border = border
-        if first_row_of_emp and emp.id not in seen_hours:
-            seen_hours.add(emp.id)
 
     # Легенда и примечания
     lr = r + 1 + len(rows) + 1

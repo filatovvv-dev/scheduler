@@ -68,6 +68,20 @@ class TestModels(unittest.TestCase):
         self.assertEqual(loaded.employees[0].periods[0].start, date(2026, 11, 5))
         self.assertEqual(loaded.settings.demand, default_demand())
 
+    def test_roundtrip_with_dates(self):
+        """Регрессия P0.1: hired_from/fired_from (date) должны корректно
+        сериализоваться в JSON и загружаться обратно."""
+        data = make_project()
+        e = data.employees[0]
+        e.hired_from = date(2026, 11, 1)
+        e.fired_from = date(2026, 11, 20)
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "data.json")
+            Storage(path).save(data)
+            loaded = Storage(path).load()
+        self.assertEqual(loaded.employees[0].hired_from, date(2026, 11, 1))
+        self.assertEqual(loaded.employees[0].fired_from, date(2026, 11, 20))
+
     def test_allowed_shifts_by_mode(self):
         e = Employee(id=1, name="X", profession="врач", rate=0.5)
         self.assertNotIn("Н", e.allowed_shift_codes())
@@ -181,8 +195,10 @@ class TestScheduler(unittest.TestCase):
         grid = self._grid()
         for (eid, dnum, _slot), code in grid.items():
             if code == "Н":
-                self.assertNotIn((eid, dnum + 1), grid,
+                self.assertNotIn((eid, dnum + 1, "main"), grid,
                                  "нельзя работать после суточного дежурства")
+                self.assertNotIn((eid, dnum - 1, "main"), grid,
+                                 "нельзя ставить дежурство впритык к работе")
 
     def test_locked_cells_not_overwritten(self):
         e = self.data.employees[1]     # врач «только дневная»

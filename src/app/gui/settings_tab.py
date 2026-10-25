@@ -137,10 +137,6 @@ class SettingsTab(ttk.Frame):
                 continue
             demand[prof] = {"day": d, "night": n}
         if errors:
-            from app.gui.common import show_errors
-            show_errors(self, errors)
-            return
-        if errors:
             show_errors(self, errors)
             return
         self.data.settings.department_name = name

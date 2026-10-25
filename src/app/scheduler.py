@@ -46,7 +46,7 @@ def compute_needs(data: ProjectData, ym: str) -> dict[str, dict[str, int]]:
     (иначе генератор честно предупредит о пустой должности в старом проекте).
     """
     demand = data.settings.demand
-    if _project_is_legacy(data):
+    if _is_legacy_cached(data):
         profs = {e.profession for e in data.employees if e.active}
         demand = {p: v for p, v in demand.items() if p in profs}
     return demand
@@ -59,6 +59,22 @@ def _project_is_legacy(data: ProjectData) -> bool:
     if not emps:
         return True
     return all(e.is_legacy_mode(data) for e in emps)
+
+
+def _is_legacy_cached(data: ProjectData) -> bool:
+    """Кэш результата _project_is_legacy на уровне объекта данных (P2):
+    сбрасывается при изменении состава сотрудников."""
+    emps = tuple(data.employees)
+    key = (id(data), len(emps), sum(1 for e in emps if e.active))
+    cache = getattr(data, "_legacy_cache", None)
+    if cache and cache[0] == key:
+        return cache[1]
+    val = _project_is_legacy(data)
+    try:
+        data._legacy_cache = (key, val)
+    except Exception:  # noqa: BLE001
+        pass
+    return val
 
 
 def generate_schedule(data: ProjectData, ym: str,
@@ -74,7 +90,7 @@ def generate_schedule(data: ProjectData, ym: str,
     employees = [e for e in data.employees if e.active]
     demand = compute_needs(data, ym)
     warnings: list[str] = []
-    legacy = _project_is_legacy(data)
+    legacy = _is_legacy_cached(data)
 
     # ---- 1. Ручные (заблокированные) ячейки --------------------------------
     cells = data.month_cells(ym)
@@ -407,7 +423,7 @@ def employee_summary(data: ProjectData, ym: str) -> list[dict]:
     year, month = map(int, ym.split("-"))
     days = month_range(year, month)
     ndays = len(days)
-    legacy = _project_is_legacy(data)
+    legacy = _is_legacy_cached(data)
     result = []
     for e in data.employees:
         if not e.active:

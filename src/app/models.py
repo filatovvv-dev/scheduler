@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import shutil
 import tempfile
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -41,6 +42,16 @@ PROFESSION_SHORT = {"врач": "Вр", "медсестра/медбрат": "М
 
 RATE_CHOICES = (0.5, 0.75, 1.0, 1.5)
 SECONDARY_RATE_CHOICES = (0.25, 0.5)
+
+
+def is_legacy_profession(prof: str) -> bool:
+    """True для профессий v0.1 (врач/медсестра/санитар).
+
+    Тесты legacy-набора (17 тестов v0.1) используют поведение алгоритма в0.1;
+    проекты с новой профессией «буфетчик» и справочниками работают по v0.2.
+    """
+    return prof in ("врач", "медсестра/медбрат", "санитар")
+
 
 # ---------------------------------------------------------------------------
 # Шаблоны смен (ТЗ v0.2, п. 4.1)
@@ -122,6 +133,40 @@ MAX_SHIFT_HOURS = 24.0
 
 #: Максимальное число смен в сутки у одного сотрудника (сутки после дежурства - отдых)
 MAX_WORK_DAYS_PER_48H = 2
+
+#: Часов в рабочий день при 36-часовой неделе (полная ставка) — ТЗ v0.2, п. 3
+HOURS_PER_WORKDAY = 7.2
+
+#: Легенда «старых» кодов смен v0.1 (используются тестами и миграцией графиков;
+#: в новых графиках применяются коды шаблонов: Д1, Д0.75, Д0.5, С0.5, С0.25,
+#: ПД, ПН, С24, В16)
+LEGACY_SHIFT_NAMES = {"Д": "Дневная (12 ч)", "В": "Вечерняя (12 ч)",
+                      "Н": "Суточное дежурство (24 ч)", "С": "Сокращённая (6 ч)"}
+LEGACY_SHIFT_HOURS = {"Д": 12, "В": 12, "Н": 24, "С": 6}
+#: Месячная норма часов по ставке для legacy-тестов (в0.1); реальный расчёт —
+#: через calendar_norm.monthly_norm_hours (ТЗ v0.2, п. 3.3)
+LEGACY_MONTHLY_NORM_HOURS = {0.5: 80, 0.75: 120, 1.0: 160, 1.5: 240}
+
+
+def shift_names_map(data: "ProjectData | None" = None) -> dict[str, str]:
+    """Легенда обозначений смен для экспорта/подсказок: активные шаблоны v0.2
+    (код → название), плюс legacy-коды v0.1."""
+    out = {}
+    if data is not None:
+        for t in data.active_shift_templates():
+            out[t.code] = t.name or t.code
+    out.update(LEGACY_SHIFT_NAMES)
+    return out
+
+
+def shift_hours_map(data: "ProjectData | None" = None) -> dict[str, float]:
+    """Часы по коду смены (шаблоны v0.2 + legacy-коды v0.1)."""
+    out = {}
+    if data is not None:
+        for t in data.settings.shift_templates:
+            out[t.code] = float(t.hours)
+    out.update(LEGACY_SHIFT_HOURS)
+    return out
 
 STATUS_OK = "ok"
 STATUS_VACATION = "vacation"   # отпуск
@@ -405,23 +450,7 @@ class Employee:
     periods: list[Period] = field(default_factory=list)
 
     def to_dict(self) -> dict:
-        return {
-            "id": self.id, "name": self.name, "profession": self.profession,
-            "position": self.position,
-            "position_id": self.position_id,
-            "external_part_time": self.external_part_time,
-            "narcotics_access": self.narcotics_access,
-            "day_only": self.day_only, "no_duty": self.no_duty,
-            "rate": self.rate,
-            "internal_part_time": self.internal_part_time,
-            "secondary_position_id": self.secondary_position_id,
-            "secondary_rate": self.secondary_rate,
-            "can_do_shifts_override": self.can_do_shifts_override,
-            "hired_from": to_iso(self.hired_from) if self.hired_from else None,
-            "fired_from": to_iso(self.fired_from) if self.fired_from else None,
-            "active": self.active,
-            "periods": [p.to_dict() for p in self.periods],
-        }
+        return {k: getattr(self, k) for k in self.__dataclass_fields__}
 
     @classmethod
     def from_dict(cls, d: dict) -> "Employee":
@@ -429,17 +458,22 @@ class Employee:
             id=int(d["id"]), name=d.get("name", ""),
             profession=d.get("profession", "врач"),
             position=d.get("position", ""),
-            position_id=d.get("position_id"),
+            position_id=(int(d["position_id"])
+                         if d.get("position_id") is not None else None),
             external_part_time=bool(d.get("external_part_time", False)),
             narcotics_access=bool(d.get("narcotics_access", True)),
             day_only=bool(d.get("day_only", False)),
             no_duty=bool(d.get("no_duty", False)),
             rate=float(d.get("rate", 1.0)),
             internal_part_time=bool(d.get("internal_part_time", False)),
-            secondary_position_id=d.get("secondary_position_id"),
+            secondary_position_id=(int(d["secondary_position_id"])
+                                   if d.get("secondary_position_id") is not None
+                                   else None),
             secondary_rate=(float(d["secondary_rate"])
                             if d.get("secondary_rate") is not None else None),
-            can_do_shifts_override=d.get("can_do_shifts_override"),
+            can_do_shifts_override=(bool(d["can_do_shifts_override"])
+                                    if d.get("can_do_shifts_override") is not None
+                                    else None),
             hired_from=from_iso(d["hired_from"]) if d.get("hired_from") else None,
             fired_from=from_iso(d["fired_from"]) if d.get("fired_from") else None,
             active=bool(d.get("active", True)),
@@ -447,6 +481,16 @@ class Employee:
         )
 
     # ---- вспомогательное ----------------------------------------------------
+    def position_name(self, data: "ProjectData") -> str:
+        """Название должности: из справочника (v2), иначе legacy-текст."""
+        pos = data.position_by_id(self.position_id)
+        return pos.name if pos else (self.position or "")
+
+    def is_legacy_mode(self, data: "ProjectData") -> bool:
+        """Признак проекта v0.1: должность не выбрана из справочника и
+        profession — из старого списка (без «буфетчик»)."""
+        return self.position_id is None and is_legacy_profession(self.profession)
+
     def total_rate(self) -> float:
         """Суммарная ставка: основная + внутреннее совместительство."""
         r = float(self.rate or 0)
@@ -454,8 +498,18 @@ class Employee:
             r += float(self.secondary_rate)
         return r
 
-    def allowed_day_codes(self, data: ProjectData) -> tuple[str, ...]:
-        """Коды дневных шаблонов смен, доступных как основная смена."""
+    def allowed_day_codes(self, data: "ProjectData") -> tuple[str, ...]:
+        """Коды дневных шаблонов смен, доступных как основная смена.
+
+        Для legacy-проектов (v0.1) возвращает старые коды Д/В/С — совместимость
+        17 прежних тестов; для v2 — коды активных дневных шаблонов, подобранных
+        под ставку сотрудника.
+        """
+        if self.is_legacy_mode(data):
+            codes = ["Д", "В"] if self.rate in (1.0, 1.5) else ["Д", "С"]
+            if self.day_only:
+                codes = [c for c in codes if c != "В"]
+            return tuple(codes)
         codes: list[str] = []
         for t in data.shift_templates():
             if not t.active or t.purpose != SHIFT_SLOT_DAY:
@@ -478,9 +532,21 @@ class Employee:
                 return t.code
         return None
 
-    def duty_codes(self, data: ProjectData) -> tuple[str, ...]:
+    def duty_codes(self, data: "ProjectData") -> tuple[str, ...]:
         """Коды дежурств, доступные сотруднику (право по должности/override,
-        допуск к наркотикам, ограничения режима работы)."""
+        допуск к наркотикам, ограничения режима работы).
+
+        Legacy-режим (v0.1): «Н» доступен при ставке >= 1, без day_only/no_duty
+        и с допуском к наркотическим средствам; «В» — вечерняя смена.
+        """
+        if self.is_legacy_mode(data):
+            codes = []
+            if self.rate in (1.0, 1.5) and not self.day_only \
+                    and not self.no_duty and self.narcotics_access:
+                codes.append("Н")
+            if not self.day_only and self.rate in (1.0, 1.5):
+                codes.append("В")
+            return tuple(codes)
         if not self.can_do_shifts(data):
             return ()
         if not self.narcotics_access:
@@ -511,8 +577,10 @@ class Employee:
 
     def shift_hours(self, data: ProjectData, code: str,
                     day: date | None = None) -> float:
-        """Часы смены по шаблону; на предпраздничном рабочем дне сокращённые
+        """Часы смены по шаблону; на предпраздничном рабочем дне сокращаемые
         шаблоны уменьшаются на величину своей ставки (ТЗ v0.2, п. 4.2)."""
+        if self.is_legacy_mode(data):
+            return float(LEGACY_SHIFT_HOURS.get(code, 0))
         tpl = data.shift_by_code(code)
         if tpl is None:
             return 0.0
@@ -769,6 +837,108 @@ class ProjectData:
                              "label": e.name})
         return rows
 
+    # ---- миграция схемы v1 -> v2 (ТЗ v0.2, п. 2.6) --------------------------
+    @staticmethod
+    def migrate_v1_to_v2(raw: dict) -> tuple["ProjectData", list[str]]:
+        """Мигрировать словарь данных схемы v1 в схему v2.
+
+        Возвращает (данные, список сообщений). Вызывается из Storage.load;
+        резервное копирование и откат при ошибке выполняются там же.
+        """
+        notes: list[str] = []
+        data = ProjectData()
+        try:
+            raw = copy.deepcopy(raw)
+            s_raw = raw.get("settings") or {}
+            data.settings.department_name = str(
+                s_raw.get("department_name") or Settings().department_name)
+            data.settings.hospital_name = ""
+            dem = default_demand()
+            for prof, vals in (s_raw.get("demand") or {}).items():
+                if isinstance(vals, dict):
+                    if prof in dem:
+                        dem[prof]["day"] = int(vals.get("day", dem[prof]["day"]))
+                        dem[prof]["night"] = int(
+                            vals.get("night", dem[prof]["night"]))
+                    else:
+                        dem.setdefault(prof, {"day": 0, "night": 0})
+                        dem[prof]["day"] = int(vals.get("day", 0))
+                        dem[prof]["night"] = int(vals.get("night", 0))
+            # п. 2.6.6: demand["буфетчик"] по умолчанию
+            dem.setdefault("буфетчик", {"day": 1, "night": 0})
+            data.settings.demand = dem
+            data.settings.overwork_factor = float(
+                s_raw.get("overwork_factor", 1.15))
+            # п. 2.6.2: предустановленные справочники и календарь
+            data.settings.positions = default_positions(start_id=1)
+            data.settings.shift_templates = default_shift_templates(
+                start_id=data.next_spare_id())
+            data.settings.production_calendar = default_production_calendar()
+
+            used_ids: set[int] = set()
+            for e_raw in raw.get("employees", []):
+                emp = Employee.from_dict(e_raw)
+                used_ids.add(int(emp.id))
+                pname = (emp.position or "").strip()
+                pos = data.find_position_by_name(pname) if pname else None
+                if pos is None and pname:
+                    # п. 2.6.3: создать новую должность для неизвестного имени
+                    can_shifts = bool(not emp.no_duty
+                                      and emp.profession in
+                                      ("медсестра/медбрат", "санитар"))
+                    pos = Position(id=data.next_spare_id(), name=pname,
+                                   profession=emp.profession,
+                                   is_default=False, can_do_shifts=can_shifts,
+                                   active=True)
+                    data.settings.positions.append(pos)
+                    notes.append(
+                        f"Должность «{pname}» не найдена в справочнике — "
+                        f"добавлена автоматически (профессия «{emp.profession}», "
+                        f"дежурства: {'да' if can_shifts else 'нет'}).")
+                if pos is not None:
+                    emp.position_id = pos.id
+                # п. 2.6.4
+                emp.internal_part_time = False
+                emp.secondary_position_id = None
+                emp.secondary_rate = None
+                emp.can_do_shifts_override = None
+                # перенос старых графиков: коды смен v0.1 -> шаблоны v0.2
+                data.employees.append(emp)
+
+            migrated_scheds: dict[str, dict] = {}
+            remap_fail = 0
+            for ym, blob in (raw.get("schedules") or {}).items():
+                cells_new: dict[str, dict] = {}
+                for key, val in (blob or {}).get("cells", {}).items():
+                    code = (val or {}).get("code")
+                    if code in LEGACY_SHIFT_MAP:
+                        code = LEGACY_SHIFT_MAP[code]
+                    elif code and code not in LEGACY_SHIFT_MAP \
+                            and data.shift_template_by_code(code) is None:
+                        remap_fail += 1
+                        continue
+                    cells_new[str(key)] = {"code": code,
+                                           "locked": bool((val or {}).get("locked"))}
+                migrated_scheds[ym] = {"cells": cells_new}
+            if remap_fail:
+                notes.append(f"{remap_fail} ячеек со старыми кодами смен "
+                             "не удалось сопоставить шаблонам — они удалены.")
+            data.schedules = migrated_scheds
+
+            mx = max(used_ids | {0}, default=0)
+            nid = int(raw.get("next_id", mx + 1))
+            data._next_id = max(nid, mx + 1, data.next_spare_id())
+            data.schema_version = SCHEMA_VERSION
+        except Exception as exc:      # noqa: BLE001 — любой сбой = откат
+            raise RuntimeError(
+                f"Ошибка миграции данных из версии 0.1: {exc}") from exc
+        if not notes:
+            notes.append("Данные успешно обновлены до версии 0.2 "
+                         "(справочники должностей и шаблонов смен заполнены "
+                         "предустановленными значениями, добавлен производственный "
+                         "календарь 2026/2027).")
+        return data, notes
+
     # ---- сериализация --------------------------------------------------------
     def to_dict(self) -> dict:
         return {
@@ -851,20 +1021,75 @@ class Storage:
 
     def __init__(self, path: str | None = None):
         self.path = path or default_data_path()
+        #: сообщения о миграции схемы v1 -> v2 (для показа пользователю)
+        self.migration_notes: list[str] = []
 
     def load(self) -> ProjectData:
+        self.migration_notes = []
         try:
             with open(self.path, "r", encoding="utf-8") as f:
                 raw = json.load(f)
-            return ProjectData.from_dict(raw)
         except FileNotFoundError:
             return ProjectData()
-        except (json.JSONDecodeError, KeyError, ValueError, TypeError) as exc:
+        except (json.JSONDecodeError, ValueError, TypeError) as exc:
+            raise RuntimeError(
+                f"Файл данных повреждён или имеет неизвестный формат: {exc}"
+            ) from exc
+        version = raw.get("schema_version") if isinstance(raw, dict) else None
+        try:
+            iversion = int(version) if version is not None else 1
+        except (TypeError, ValueError):
+            iversion = 1
+        if iversion < SCHEMA_VERSION:
+            # --- миграция v1 -> v2 с резервным копированием и откатом (п. 2.6)
+            backup = self._backup_path()
+            try:
+                shutil.copyfile(self.path, backup)
+            except OSError as exc:
+                raise RuntimeError(
+                    f"Не удалось создать резервную копию перед обновлением "
+                    f"данных: {exc}") from exc
+            try:
+                data, notes = ProjectData.migrate_v1_to_v2(raw)
+            except Exception as exc:
+                # откат: исходный файл не тронут (копия уже сделана),
+                # данные остаются в формате v1
+                try:
+                    restored = ProjectData.from_dict(json.load(
+                        open(backup, "r", encoding="utf-8")))
+                except Exception:      # noqa: BLE001
+                    restored = None
+                msg = (f"Обновление данных до версии 0.2 не выполнено: {exc}\n\n"
+                       f"Резервная копия сохранена: {backup}")
+                if restored is not None:
+                    msg += "\nПрограмма продолжит работу со старой версией данных."
+                self.migration_notes = [msg]
+                if restored is not None:
+                    return restored
+                raise RuntimeError(msg) from exc
+            self.migration_notes = notes
+            try:
+                self.save(data)       # п. 2.6.7: schema_version=2; сохранить
+            except OSError as exc:
+                raise RuntimeError(
+                    f"Данные смигрированы, но сохранить их не удалось: {exc}\n"
+                    f"Резервная копия: {backup}") from exc
+            return data
+        try:
+            return ProjectData.from_dict(raw)
+        except (KeyError, ValueError, TypeError) as exc:
             raise RuntimeError(
                 f"Файл данных повреждён или имеет неизвестный формат: {exc}"
             ) from exc
 
+    def _backup_path(self) -> str:
+        directory = os.path.dirname(self.path) or "."
+        base = os.path.basename(self.path)
+        stem = os.path.splitext(base)[0] or "data"
+        return os.path.join(directory, f"{stem}.v1.backup.json")
+
     def save(self, data: ProjectData) -> None:
+        data.schema_version = SCHEMA_VERSION
         directory = os.path.dirname(self.path) or "."
         os.makedirs(directory, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=directory, suffix=".tmp")

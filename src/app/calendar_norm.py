@@ -94,11 +94,6 @@ def pre_holiday_working_days_of_month(data, ym: str) -> list[date]:
             if d.year == year and d.month == month and d in wd]
 
 
-def is_pre_holiday(data, d: date) -> bool:
-    """Является ли день предпраздничным РАБОЧИМ днём (по календарю года)."""
-    return d in pre_holiday_working_days_of_month(data, f"{d.year:04d}-{d.month:02d}")
-
-
 def monthly_norm_hours(data, rate: float, ym: str) -> float:
     """Норма часов за месяц: rate × (раб.дни × 7,2 − предпраздничные) (п. 3.3)."""
     wd = len(working_days_of_month(data, ym))

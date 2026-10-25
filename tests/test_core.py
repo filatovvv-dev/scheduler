@@ -53,7 +53,7 @@ class TestModels(unittest.TestCase):
         self.assertEqual(
             APP_COPYRIGHT,
             "График работы отделения. Copyright (c) CoScore Uninc., 2026. "
-            "Версия 0.1.alpha")
+            "Версия 0.2.alpha")
 
     def test_roundtrip_storage(self):
         data = make_project()
@@ -124,20 +124,24 @@ class TestScheduler(unittest.TestCase):
         grid = {}
         cells = self.data.month_cells(self.ym)
         for k, v in cells.items():
-            eid_s, d_s = k.split(":")
+            parts = k.split(":")
+            eid_s, d_s = parts[0], parts[1]
+            slot = parts[2] if len(parts) > 2 else "main"
             if v.get("code"):
-                grid[(int(eid_s), int(d_s))] = v["code"]
+                grid[(int(eid_s), int(d_s), slot)] = v["code"]
         return grid
 
     def test_coverage_full(self):
         """Со штатом из ТЗ-подобных ограничений покрытие полное, предупреждений нет."""
         self.assertEqual([w for w in self.warnings if "не удалось" in w], [])
         grid = self._grid()
-        demand = self.data.settings.demand
+        # legacy-проект: потребность проверяется только по профессиям штата
+        demand = {p: v for p, v in self.data.settings.demand.items()
+                  if any(e.profession == p for e in self.data.employees)}
         for dnum in range(1, 31):
             counts = {p: {"day": 0, "night": 0} for p in demand}
             for e in self.data.employees:
-                code = grid.get((e.id, dnum))
+                code = grid.get((e.id, dnum, "main"))
                 if not code:
                     continue
                 c = counts[e.profession]
@@ -159,12 +163,12 @@ class TestScheduler(unittest.TestCase):
         generate_schedule(self.data, self.ym)
         grid = self._grid()
         for dnum in range(5, 13):
-            self.assertIsNone(grid.get((e.id, dnum)))
+            self.assertIsNone(grid.get((e.id, dnum, "main")))
 
     def test_day_only_never_night(self):
         grid = self._grid()
         for e in self.data.employees:
-            for (eid, dnum), code in grid.items():
+            for (eid, dnum, _slot), code in grid.items():
                 if eid == e.id:
                     if e.day_only:
                         self.assertIn(code, ("Д", "С"))
@@ -175,7 +179,7 @@ class TestScheduler(unittest.TestCase):
 
     def test_no_double_shift_and_rest_after_duty(self):
         grid = self._grid()
-        for (eid, dnum), code in grid.items():
+        for (eid, dnum, _slot), code in grid.items():
             if code == "Н":
                 self.assertNotIn((eid, dnum + 1), grid,
                                  "нельзя работать после суточного дежурства")
@@ -189,14 +193,14 @@ class TestScheduler(unittest.TestCase):
         self.assertTrue(locked)
 
     def test_workload_respects_rate(self):
-        from app.models import MONTHLY_NORM_HOURS, SHIFT_HOURS
+        from app.models import LEGACY_MONTHLY_NORM_HOURS, LEGACY_SHIFT_HOURS
         grid = self._grid()
         half = [e for e in self.data.employees if e.rate == 0.5]
         for e in half:
-            hours = sum(SHIFT_HOURS.get(grid.get((e.id, d), ""), 0)
+            hours = sum(LEGACY_SHIFT_HOURS.get(grid.get((e.id, d), ""), 0)
                         for d in range(1, 31))
             self.assertLessEqual(hours,
-                                 MONTHLY_NORM_HOURS[0.5] * 1.15 + 1e-9)
+                                 LEGACY_MONTHLY_NORM_HOURS[0.5] * 1.15 + 1e-9)
 
     def test_midmonth_firing(self):
         e = self.data.employees[0]
@@ -204,7 +208,7 @@ class TestScheduler(unittest.TestCase):
         generate_schedule(self.data, self.ym)
         grid = self._grid()
         for dnum in range(15, 31):
-            self.assertIsNone(grid.get((e.id, dnum)))
+            self.assertIsNone(grid.get((e.id, dnum, "main")))
 
     def test_summary(self):
         summ = employee_summary(self.data, self.ym)

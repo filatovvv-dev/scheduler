@@ -450,7 +450,9 @@ class Employee:
     periods: list[Period] = field(default_factory=list)
 
     def to_dict(self) -> dict:
-        return {k: getattr(self, k) for k in self.__dataclass_fields__}
+        d = {k: getattr(self, k) for k in self.__dataclass_fields__}
+        d["periods"] = [p.to_dict() for p in self.periods]
+        return d
 
     @classmethod
     def from_dict(cls, d: dict) -> "Employee":
@@ -481,14 +483,19 @@ class Employee:
         )
 
     # ---- вспомогательное ----------------------------------------------------
-    def position_name(self, data: "ProjectData") -> str:
+    def position_name(self, data: "ProjectData | None" = None) -> str:
         """Название должности: из справочника (v2), иначе legacy-текст."""
-        pos = data.position_by_id(self.position_id)
-        return pos.name if pos else (self.position or "")
+        if data is not None:
+            pos = data.position_by_id(self.position_id)
+            if pos:
+                return pos.name
+        return self.position or ""
 
-    def is_legacy_mode(self, data: "ProjectData") -> bool:
+    def is_legacy_mode(self, data: "ProjectData | None" = None) -> bool:
         """Признак проекта v0.1: должность не выбрана из справочника и
         profession — из старого списка (без «буфетчик»)."""
+        if data is None:
+            return is_legacy_profession(self.profession)
         return self.position_id is None and is_legacy_profession(self.profession)
 
     def total_rate(self) -> float:
@@ -498,14 +505,14 @@ class Employee:
             r += float(self.secondary_rate)
         return r
 
-    def allowed_day_codes(self, data: "ProjectData") -> tuple[str, ...]:
+    def allowed_day_codes(self, data: "ProjectData | None" = None) -> tuple[str, ...]:
         """Коды дневных шаблонов смен, доступных как основная смена.
 
         Для legacy-проектов (v0.1) возвращает старые коды Д/В/С — совместимость
         17 прежних тестов; для v2 — коды активных дневных шаблонов, подобранных
         под ставку сотрудника.
         """
-        if self.is_legacy_mode(data):
+        if data is None or self.is_legacy_mode(data):
             codes = ["Д", "В"] if self.rate in (1.0, 1.5) else ["Д", "С"]
             if self.day_only:
                 codes = [c for c in codes if c != "В"]
@@ -539,7 +546,7 @@ class Employee:
         Legacy-режим (v0.1): «Н» доступен при ставке >= 1, без day_only/no_duty
         и с допуском к наркотическим средствам; «В» — вечерняя смена.
         """
-        if self.is_legacy_mode(data):
+        if data is None or self.is_legacy_mode(data):
             codes = []
             if self.rate in (1.0, 1.5) and not self.day_only \
                     and not self.no_duty and self.narcotics_access:
@@ -562,24 +569,31 @@ class Employee:
             codes.append(t.code)
         return tuple(codes)
 
-    def can_do_shifts(self, data: ProjectData) -> bool:
+    def can_do_shifts(self, data: "ProjectData | None" = None) -> bool:
         """Право на дежурства: override важнее должности; no_duty запрещает всё."""
         if self.no_duty:
             return False
         if self.can_do_shifts_override is not None:
             return bool(self.can_do_shifts_override)
+        if data is None:
+            # legacy-эвристика: полные ставки без ограничений режима
+            return self.rate in (1.0, 1.5) and not self.day_only
         pos = data.position_by_id(self.position_id)
         return bool(pos and pos.can_do_shifts)
 
-    def allowed_shift_codes(self, data: ProjectData) -> tuple[str, ...]:
-        """Все коды смен, допустимые сотруднику (дневные + дежурства)."""
-        return tuple(list(self.allowed_day_codes(data)) + list(self.duty_codes(data)))
+    def allowed_shift_codes(self, data: "ProjectData | None" = None) -> tuple[str, ...]:
+        """Все коды смен, допустимые сотруднику (дневные + дежурства), без дублей."""
+        out: list[str] = []
+        for c in (*self.allowed_day_codes(data), *self.duty_codes(data)):
+            if c not in out:
+                out.append(c)
+        return tuple(out)
 
-    def shift_hours(self, data: ProjectData, code: str,
+    def shift_hours(self, data: "ProjectData | None", code: str,
                     day: date | None = None) -> float:
         """Часы смены по шаблону; на предпраздничном рабочем дне сокращаемые
         шаблоны уменьшаются на величину своей ставки (ТЗ v0.2, п. 4.2)."""
-        if self.is_legacy_mode(data):
+        if data is None or self.is_legacy_mode(data):
             return float(LEGACY_SHIFT_HOURS.get(code, 0))
         tpl = data.shift_by_code(code)
         if tpl is None:
@@ -646,14 +660,19 @@ class Settings:
     production_calendar: dict[int, "YearCalendar"] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
+        cal = {}
+        for y, c in self.production_calendar.items():
+            if isinstance(c, YearCalendar):
+                cal[str(y)] = c.to_dict()
+            elif isinstance(c, dict):
+                cal[str(y)] = c
         return {"department_name": self.department_name,
                 "hospital_name": self.hospital_name,
                 "demand": copy.deepcopy(self.demand),
                 "overwork_factor": self.overwork_factor,
                 "positions": [p.to_dict() for p in self.positions],
                 "shift_templates": [t.to_dict() for t in self.shift_templates],
-                "production_calendar": {str(y): c.to_dict()
-                                        for y, c in self.production_calendar.items()}}
+                "production_calendar": cal}
 
     @classmethod
     def from_dict(cls, d: dict) -> "Settings":

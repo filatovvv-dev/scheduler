@@ -12,9 +12,10 @@ from __future__ import annotations
 import os
 from datetime import date
 
+from .calendar_norm import is_pre_holiday, monthly_norm_hours
 from .models import (
-    APP_COPYRIGHT, Employee, ProjectData, SHIFT_HOURS, SHIFT_NAMES,
-    STATUS_OK, month_name_ru, month_range,
+    APP_COPYRIGHT, Employee, ProjectData, STATUS_OK,
+    month_name_ru, month_range, shift_names_map,
 )
 from .scheduler import employee_summary
 
@@ -27,22 +28,51 @@ STATUS_MARK = {
 }
 
 
-def _month_cells_grid(data: ProjectData, ym: str) -> tuple[list[Employee], list[date]]:
+def _month_rows(data: ProjectData, ym: str) -> tuple[list[dict], list[date]]:
+    """Строки таблицы графика (сотрудник × слот, ТЗ v0.2 п. 4.3) и дни месяца."""
     year, month = map(int, ym.split("-"))
     days = month_range(year, month)
-    emps = [e for e in data.employees if e.active]
-    return emps, days
+    return data.schedule_rows(ym), days
 
 
-def _cell_value(data: ProjectData, ym: str, emp: Employee, day: date) -> str:
-    code, locked = data.get_cell(ym, emp.id, day.day)
+def _cell_value(data: ProjectData, ym: str, emp: Employee, day: date,
+                slot: str = "main") -> str:
+    code, locked = data.get_cell(ym, emp.id, day.day, slot=slot)
     if code:
-        # ручные корректировки помечаем звёздочкой в PDF/XLSX
-        return code + ("*" if locked else "")
+        parts = []
+        if locked:
+            parts.append("*")           # ручная корректировка
+        if slot == "main" and is_pre_holiday(data, day):
+            parts.append("†")           # предпраздничное сокращение (п. 4.2)
+        return code + "".join(parts)
+    if slot != "main":
+        return ""
     status = emp.status_on(day)
     if status == STATUS_OK:
         return ""
     return STATUS_MARK.get(status, "")
+
+
+def _title_lines(data: ProjectData, ym: str) -> list[str]:
+    """Строки заголовка: больница (если заполнена) над отделением (п. 6.6)."""
+    year, month = map(int, ym.split("-"))
+    lines = []
+    hosp = (data.settings.hospital_name or "").strip()
+    if hosp:
+        lines.append(hosp)
+    dept = (data.settings.department_name or "").strip()
+    lines.append(f"График работы сотрудников — {dept}" if dept
+                 else "График работы сотрудников")
+    lines.append(f"{month_name_ru(month)} {year}")
+    return lines
+
+
+def _legend_text(data: ProjectData) -> str:
+    names = shift_names_map(data)
+    legend = "; ".join(f"{k} — {v}" for k, v in names.items())
+    return (f"Обозначения: {legend}. ОТ — отпуск; Б — больничный; "
+            "ув — уволен; «*» — ручная корректировка; «†» — предпраздничное "
+            "сокращение времени смены.")
 
 
 # ---------------------------------------------------------------------------
@@ -55,7 +85,7 @@ def export_xlsx(data: ProjectData, ym: str, path: str) -> None:
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
     from openpyxl.utils import get_column_letter
 
-    emps, days = _month_cells_grid(data, ym)
+    rows, days = _month_rows(data, ym)
     year, month = map(int, ym.split("-"))
 
     wb = Workbook()
@@ -68,19 +98,22 @@ def export_xlsx(data: ProjectData, ym: str, path: str) -> None:
     header_fill = PatternFill("solid", fgColor="D9E2F3")
     weekend_fill = PatternFill("solid", fgColor="FDEBD0")
     locked_fill = PatternFill("solid", fgColor="E2EFDA")
+    alt_fill = PatternFill("solid", fgColor="F5F7FB")
 
-    ncols = 4 + len(days) + 2   # ФИО, проф, должность, ставка + дни + смены/часы
+    ncols = 4 + len(days) + 3   # ФИО, проф, должность, ставка + дни + смены/часы/норма
 
-    # Заголовок
-    ws.cell(1, 1, f"График работы сотрудников — {data.settings.department_name}")
-    ws.cell(1, 1).font = Font(bold=True, size=14)
-    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=ncols)
-    ws.cell(2, 1, f"{month_name_ru(month)} {year}")
-    ws.cell(2, 1).font = Font(bold=True, size=12)
-    ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=ncols)
+    # Заголовок: больница (если заполнена) над отделением (п. 6.6)
+    titles = _title_lines(data, ym)
+    fonts = [Font(bold=True, size=12), Font(bold=True, size=14), Font(bold=True, size=12)]
+    for i, t in enumerate(titles):
+        c = ws.cell(1 + i, 1, t)
+        c.font = fonts[min(i + (1 if len(titles) == 3 else 0), 2)]
+        ws.merge_cells(start_row=1 + i, start_column=1,
+                       end_row=1 + i, end_column=ncols)
+    base = len(titles)
 
     # Шапка таблицы
-    r = 4
+    r = base + 2
     heads = ["ФИО", "Профессия", "Должность", "Ставка"]
     for i, h in enumerate(heads, start=1):
         c = ws.cell(r, i, h)
@@ -95,40 +128,63 @@ def export_xlsx(data: ProjectData, ym: str, path: str) -> None:
         c.border = border
         c.alignment = center
         ws.cell(r + 1, 5 + j, "В" if d.weekday() >= 5 else "").alignment = center
-    for k, h in enumerate(["Смен", "Часов"]):
+    for k, h in enumerate(["Смен", "Часов", "Норма"]):
         c = ws.cell(r, 5 + len(days) + k, h)
         c.font = Font(bold=True)
         c.fill = header_fill
         c.border = border
         c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
 
-    # Строки сотрудников
+    # Строки графика: сотрудник × слот; сводка — на уровне сотрудника
     summary = {s["id"]: s for s in employee_summary(data, ym)}
-    for i, emp in enumerate(emps):
-        row = r + 1 + i
-        vals = [emp.name, emp.profession, emp.position, f"{emp.rate:g}"]
+    seen_hours = set()
+    row_i = 0
+    for ri, rowdef in enumerate(rows):
+        emp: Employee = rowdef["emp"]
+        slot = rowdef["slot"]
+        label = rowdef["label"]
+        row = r + 1 + ri
+        pos_name = emp.position_name(data)
+        if slot == "sec":
+            sp = data.position_by_id(emp.secondary_position_id)
+            pos_name = sp.name if sp else ""
+        vals = [label, emp.profession if slot == "main" else "",
+                pos_name,
+                f"{emp.rate:g}" if slot == "main" else
+                (f"{emp.secondary_rate:g}" if emp.secondary_rate else "")]
         for k, v in enumerate(vals, start=1):
             c = ws.cell(row, k, v)
             c.border = border
+            if ri % 2:
+                c.fill = alt_fill
         for j, d in enumerate(days):
-            c = ws.cell(row, 5 + j, _cell_value(data, ym, emp, d))
+            c = ws.cell(row, 5 + j, _cell_value(data, ym, emp, d, slot))
             c.border = border
             c.alignment = center
-            if d.weekday() >= 5:
+            if ri % 2:
+                c.fill = alt_fill
+            if d.weekday() >= 5 and slot == "main":
                 c.fill = weekend_fill
-            code, locked = data.get_cell(ym, emp.id, d.day)
+            code, locked = data.get_cell(ym, emp.id, d.day, slot=slot)
             if code and locked:
                 c.fill = locked_fill
         s = summary.get(emp.id, {"shifts": 0, "hours": 0})
-        ws.cell(row, 5 + len(days), s["shifts"]).border = border
-        ws.cell(row, 5 + len(days) + 1, s["hours"]).border = border
+        first_row_of_emp = slot == "main"
+        ws.cell(row, 5 + len(days),
+                s["shifts"] if first_row_of_emp else "").border = border
+        hrs = ws.cell(row, 5 + len(days) + 1,
+                      s["hours"] if first_row_of_emp else "")
+        hrs.border = border
+        nrm = ws.cell(row, 5 + len(days) + 2,
+                      s.get("norm_hours", "") if first_row_of_emp else "")
+        nrm.border = border
+        if first_row_of_emp and emp.id not in seen_hours:
+            seen_hours.add(emp.id)
 
     # Легенда и примечания
-    lr = r + 1 + len(emps) + 1
+    lr = r + 1 + len(rows) + 1
     ws.cell(lr, 1, "Обозначения:").font = Font(bold=True)
-    legend = "; ".join(f"{k} — {v}" for k, v in SHIFT_NAMES.items())
-    ws.cell(lr + 1, 1, legend)
-    ws.cell(lr + 2, 1, "ОТ — отпуск; Б — больничный; ув — уволен; * — ручная корректировка.")
+    ws.cell(lr + 1, 1, _legend_text(data))
     ws.cell(lr + 4, 1, APP_COPYRIGHT)
 
     # Ширины колонок
@@ -190,46 +246,58 @@ def export_pdf(data: ProjectData, ym: str, path: str) -> None:
         except Exception:
             pass
 
-    emps, days = _month_cells_grid(data, ym)
+    rows, days = _month_rows(data, ym)
     year, month = map(int, ym.split("-"))
 
     styles = getSampleStyleSheet()
     st_title = ParagraphStyle("t", parent=styles["Normal"], fontName=font_bold,
                               fontSize=14, leading=17)
+    st_hosp = ParagraphStyle("h", parent=styles["Normal"], fontName=font_name,
+                             fontSize=10, leading=13)
     st_month = ParagraphStyle("m", parent=styles["Normal"], fontName=font_bold,
                               fontSize=12, leading=15)
     st_small = ParagraphStyle("s", parent=styles["Normal"], fontName=font_name,
                               fontSize=8, leading=10)
     st_cell = ParagraphStyle("c", parent=st_small, alignment=1)
 
-    story = [
-        Paragraph(f"График работы сотрудников — {data.settings.department_name}",
-                  st_title),
-        Paragraph(f"{month_name_ru(month)} {year}", st_month),
-        Spacer(1, 6),
-    ]
+    titles = _title_lines(data, ym)
+    story: list = []
+    for i, t in enumerate(titles):
+        if len(titles) == 3 and i == 0:
+            story.append(Paragraph(t, st_hosp))
+        elif i == len(titles) - 1:
+            story.append(Paragraph(t, st_month))
+        else:
+            story.append(Paragraph(t, st_title))
+    story.append(Spacer(1, 6))
 
-    # Таблица: ФИО + дни + смены + часы
-    header = ["ФИО"] + [str(d.day) for d in days] + ["См", "Ч"]
-    rows: list[list] = [[Paragraph(f"<b>{h}</b>", st_cell) for h in header]]
+    # Таблица: ФИО/строка + дни + смены + часы + норма
+    header = ["ФИО"] + [str(d.day) for d in days] + ["См", "Ч", "Н"]
+    rows_pdf: list[list] = [[Paragraph(f"<b>{h}</b>", st_cell) for h in header]]
     summary = {s["id"]: s for s in employee_summary(data, ym)}
-    for emp in emps:
-        line = [Paragraph(emp.name or f"#{emp.id}", st_small)]
+    for rowdef in rows:
+        emp: Employee = rowdef["emp"]
+        slot = rowdef["slot"]
+        line = [Paragraph(rowdef["label"] or f"#{emp.id}", st_small)]
         for d in days:
-            line.append(Paragraph(_cell_value(data, ym, emp, d), st_cell))
+            line.append(Paragraph(_cell_value(data, ym, emp, d, slot), st_cell))
         s = summary.get(emp.id, {"shifts": 0, "hours": 0})
-        line.append(Paragraph(str(s["shifts"]), st_cell))
-        line.append(Paragraph(str(s["hours"]), st_cell))
-        rows.append(line)
+        if slot == "main":
+            line.append(Paragraph(str(s["shifts"]), st_cell))
+            line.append(Paragraph(str(s["hours"]), st_cell))
+            line.append(Paragraph(str(s.get("norm_hours", "")), st_cell))
+        else:
+            line.extend([Paragraph("", st_cell)] * 3)
+        rows_pdf.append(line)
 
     pagesize = landscape(A3) if len(days) >= 29 else landscape(A4)
     usable = (pagesize[0] - 16 * mm)   # ширина без полей
     name_w = 45 * mm
     sum_w = 16 * mm
     day_w = max(4.5, (usable - name_w - sum_w) / max(len(days), 1))
-    col_w = [name_w] + [day_w] * len(days) + [8 * mm, 8 * mm]
+    col_w = [name_w] + [day_w] * len(days) + [8 * mm, 10 * mm, 10 * mm]
     ncol = len(header)
-    table = LongTable(rows, colWidths=col_w[:ncol], repeatRows=1)
+    table = LongTable(rows_pdf, colWidths=col_w[:ncol], repeatRows=1)
 
     style_cmds = [
         ("GRID", (0, 0), (-1, -1), 0.4, colors.grey),
@@ -245,9 +313,7 @@ def export_pdf(data: ProjectData, ym: str, path: str) -> None:
     story.append(table)
     story.append(Spacer(1, 8))
 
-    legend = ("Обозначения: " + "; ".join(f"{k} — {v}" for k, v in SHIFT_NAMES.items()) +
-              ". ОТ — отпуск; Б — больничный; ув — уволен; «*» — ручная корректировка.")
-    story.append(Paragraph(legend, st_small))
+    story.append(Paragraph(_legend_text(data), st_small))
     story.append(Spacer(1, 4))
     story.append(Paragraph(APP_COPYRIGHT, st_small))
 

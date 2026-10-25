@@ -39,8 +39,17 @@ MAX_CONSECUTIVE_WORK_DAYS = 6
 
 
 def compute_needs(data: ProjectData, ym: str) -> dict[str, dict[str, int]]:
-    """Потребность отделения (одинакова для всех дней месяца)."""
-    return data.settings.demand
+    """Потребность отделения (одинакова для всех дней месяца).
+
+    Legacy-проекты (v0.1) используют три прежние профессии — потребность по
+    «буфетчику» игнорируется, если штат таких сотрудников не содержит
+    (иначе генератор честно предупредит о пустой должности в старом проекте).
+    """
+    demand = data.settings.demand
+    if _project_is_legacy(data):
+        profs = {e.profession for e in data.employees if e.active}
+        demand = {p: v for p, v in demand.items() if p in profs}
+    return demand
 
 
 def _project_is_legacy(data: ProjectData) -> bool:

@@ -7,7 +7,12 @@ from datetime import date
 from tkinter import ttk
 
 from app.models import (
-    SHIFT_NAMES, STATUS_OK, ProjectData, month_name_ru, month_range,
+    LEGACY_SHIFT_HOURS, SHIFT_SLOT_DAY, SHIFT_SLOT_DUTY, STATUS_OK,
+    ProjectData, month_name_ru, month_range,
+)
+from app.calendar_norm import (
+    is_pre_holiday, norm_for_employee, norm_summary_label,
+    shift_display_range,
 )
 from app.scheduler import generate_schedule
 from app.gui.common import show_errors, show_warnings
@@ -16,11 +21,17 @@ from app.validation import check_assignment
 STATUS_MARK = {"vacation": "ОТ", "sick": "Б", "hired": "—", "fired": "ув"}
 
 CELL_COLORS = {
-    "Д": "#cfe6ff",   # дневная
-    "В": "#ffe9c9",   # вечерняя
-    "Н": "#d8f0cf",   # суточное дежурство
-    "С": "#ece0fa",   # сокращённая
+    "Д": "#cfe6ff",   # дневная (legacy)
+    "В": "#ffe9c9",   # вечерняя (legacy)
+    "Н": "#d8f0cf",   # суточное дежурство (legacy)
+    "С": "#ece0fa",   # сокращённая (legacy)
+    # v0.2 — шаблоны
+    "Д1": "#cfe6ff", "Д0.75": "#cfe6ff", "Д0.5": "#cfe6ff",
+    "С0.5": "#ece0fa", "С0.25": "#ece0fa",
+    "ПД": "#ffe9c9", "ПН": "#ffd6cc", "С24": "#d8f0cf", "В16": "#ffdfba",
 }
+DAY_COLOR, DUTY_COLOR, COMBINED_COLOR = "#cfe6ff", "#d8f0cf", "#ece0fa"
+ALT_ROW_BG = "#f4f7fb"
 LOCKED_BORDER = "#e07b39"
 WEEKEND_BG = "#fff2dc"
 BLOCKED_BG = "#f2f2f2"
@@ -104,40 +115,56 @@ class ScheduleTab(ttk.Frame):
         self._cells.clear()
 
         days = month_range(*map(int, ym.split("-")))
-        emps = [e for e in self.data.employees if e.active]
+        rows = self.data.schedule_rows(ym)
 
         # заголовок
         ttk.Label(self.inner, text="ФИО", font=("", 9, "bold"),
                   relief="solid", width=28, anchor="w").grid(row=0, column=0,
                                                              sticky="nsew")
         for j, d in enumerate(days):
-            lbl = tk.Label(self.inner, text=str(d.day), width=4,
+            txt = str(d.day) + ("*" if not self._is_legacy_project()
+                                and is_pre_holiday(self.data, d) else "")
+            lbl = tk.Label(self.inner, text=txt, width=4,
                            relief="solid", bd=1, font=("", 8, "bold"),
                            bg=WEEKEND_BG if d.weekday() >= 5 else "#dbe7f5")
             lbl.grid(row=0, column=1 + j, sticky="nsew")
-        ttk.Label(self.inner, text="Часы", font=("", 9, "bold"),
-                  relief="solid", width=6).grid(row=0, column=len(days) + 1,
-                                               sticky="nsew")
+        ttk.Label(self.inner, text="Часы/норма", font=("", 9, "bold"),
+                  relief="solid", width=11).grid(row=0, column=len(days) + 1,
+                                                 sticky="nsew")
 
-        hours_total = 0
-        for i, emp in enumerate(emps):
+        grand_hours = 0.0
+        for i, r in enumerate(rows):
             row = 1 + i
-            name_txt = emp.name
+            emp, slot, label = r["emp"], r["slot"], r["label"]
+            name_txt = label
             if len(name_txt) > 30:
                 name_txt = name_txt[:29] + "…"
+            base_bg = ALT_ROW_BG if (i % 2 == 1) else "#ffffff"
             cell = tk.Label(self.inner, text=name_txt, anchor="w",
-                            relief="solid", bd=1, width=28)
+                            relief="solid", bd=1, width=28, bg=base_bg)
             cell.grid(row=row, column=0, sticky="nsew")
-            eh = 0
+            eh = 0.0
             for j, d in enumerate(days):
-                code, locked = self.data.get_cell(ym, emp.id, d.day)
+                code, locked = self.data.get_cell(ym, emp.id, d.day, slot=slot)
                 status = emp.status_on(d)
-                bg = "#ffffff"
+                bg = base_bg
                 txt = ""
+                tip = ""
                 if code:
                     txt = code
-                    bg = CELL_COLORS.get(code, "#ffffff")
-                    eh += {"Д": 12, "В": 12, "Н": 24, "С": 6}.get(code, 0)
+                    tpl = self.data.shift_by_code(code)
+                    if tpl is not None:
+                        bg = {"day": DAY_COLOR, "combined": COMBINED_COLOR,
+                              "duty": DUTY_COLOR}.get(tpl.purpose, "#ffffff")
+                        eh += emp.shift_hours(self.data, code, d)
+                        if is_pre_holiday(self.data, d) \
+                                and tpl.shortenable:
+                            st, en = shift_display_range(self.data, tpl, d)
+                            tip = f"{code}: {st}–{en} (предпраздничное сокращение)"
+                            txt = code[:3] + "*"
+                    else:
+                        bg = CELL_COLORS.get(code, "#ffffff")
+                        eh += LEGACY_SHIFT_HOURS.get(code, 0)
                 elif status != STATUS_OK:
                     txt = STATUS_MARK.get(status, "")
                     bg = BLOCKED_BG
@@ -148,54 +175,113 @@ class ScheduleTab(ttk.Frame):
                 if locked and code:
                     lbl.configure(highlightbackground=LOCKED_BORDER,
                                   highlightcolor=LOCKED_BORDER, highlightthickness=2)
+                if tip:
+                    lbl.bind("<Enter>", lambda e, t=tip, w=lbl: self._tip(w, t))
+                    lbl.bind("<Leave>", lambda e: self._hide_tip())
                 lbl.grid(row=row, column=1 + j, sticky="nsew")
                 lbl.bind("<Button-1>",
-                         lambda e, emp_=emp, d_=d: self._cycle(emp_, d_))
+                         lambda e, emp_=emp, d_=d, slot_=slot:
+                         self._cycle(emp_, d_, slot_))
                 lbl.bind("<Button-3>",
-                         lambda e, emp_=emp, d_=d: self._clear_cell(emp_, d_))
+                         lambda e, emp_=emp, d_=d, slot_=slot:
+                         self._clear_cell(emp_, d_, slot_))
                 lbl.bind("<Double-Button-1>",
-                         lambda e, emp_=emp, d_=d: self._toggle_lock(emp_, d_))
-                self._cells[(emp.id, d.day)] = lbl
-            hours_total += eh
-            ttk.Label(self.inner, text=str(eh), relief="solid", width=6)\
+                         lambda e, emp_=emp, d_=d, slot_=slot:
+                         self._toggle_lock(emp_, d_, slot_))
+                self._cells[(emp.id, d.day, slot)] = lbl
+            grand_hours += eh
+            norm = norm_for_employee(self.data, emp, ym) if slot == "main" else 0
+            if slot == "sec":
+                htxt = ""
+            else:
+                htxt = f"{eh:g}/{norm:g}" if norm else f"{eh:g}"
+            ttk.Label(self.inner, text=htxt, relief="solid", width=11)\
                 .grid(row=row, column=len(days) + 1, sticky="nsew")
 
         n_uncovered = self._count_uncovered(ym, days)
-        msg = f"Всего часов за месяц: {hours_total}."
+        msg = f"Всего часов за месяц: {grand_hours:g}. {norm_summary_label(self.data, ym)}"
         if n_uncovered:
             msg += f"  Дней с неполным покрытием потребности: {n_uncovered}."
         self.lbl_status.config(text=msg or " ")
 
+    def _is_legacy_project(self) -> bool:
+        """True, если ни у одного сотрудника нет ссылки на справочник."""
+        return all(e.position_id is None for e in self.data.employees)
+
+    # ------------------------------------------------------------------ тултип
+    _tipwin = None
+
+    def _tip(self, widget, text):
+        self._hide_tip()
+        x = widget.winfo_rootx() + 20
+        y = widget.winfo_rooty() + 16
+        w = tk.Toplevel(widget)
+        w.wm_overrideredirect(True)
+        w.wm_geometry(f"+{x}+{y}")
+        tk.Label(w, text=text, background="#ffffe0", relief="solid", bd=1,
+                 font=("", 8)).pack()
+        ScheduleTab._tipwin = w
+
+    def _hide_tip(self):
+        if ScheduleTab._tipwin is not None:
+            try:
+                ScheduleTab._tipwin.destroy()
+            except tk.TclError:
+                pass
+            ScheduleTab._tipwin = None
+
     def _count_uncovered(self, ym, days) -> int:
         demand = self.data.settings.demand
         bad = 0
+        legacy = self._is_legacy_project()
         for d in days:
             counts = {p: {"day": 0, "night": 0} for p in demand}
             for e in self.data.employees:
-                if not e.active:
-                    continue
-                code, _ = self.data.get_cell(ym, e.id, d.day)
-                if not code or e.profession not in counts:
+                if not e.active or e.profession not in counts:
                     continue
                 c = counts[e.profession]
-                if code in ("Д", "В", "С"):
-                    c["day"] += 1
-                elif code == "Н":
-                    c["day"] += 1
-                    c["night"] += 1
-            if any(counts[p]["day"] < demand[p]["day"] or
-                   counts[p]["night"] < demand[p]["night"] for p in demand):
+                code, _ = self.data.get_cell(ym, e.id, d.day, slot="main")
+                if code:
+                    if legacy:
+                        if code in ("Д", "В", "С"):
+                            c["day"] += 1
+                        elif code == "Н":
+                            c["day"] += 1
+                            c["night"] += 1
+                    else:
+                        tpl = self.data.shift_by_code(code)
+                        if tpl is not None:
+                            if tpl.purpose in (SHIFT_SLOT_DAY, SHIFT_SLOT_DUTY):
+                                c["day"] += 1
+                            if tpl.covers_night:
+                                c["night"] += 1
+                sec, _ = self.data.get_cell(ym, e.id, d.day, slot="sec")
+                if sec and not legacy:
+                    tpl = self.data.shift_by_code(sec)
+                    if tpl is not None and tpl.purpose == SHIFT_SLOT_DAY:
+                        pass  # совмещение не увеличивает штатное покрытие
+            if any(counts[p]["day"] < int(demand[p].get("day", 0)) or
+                   counts[p]["night"] < int(demand[p].get("night", 0))
+                   for p in demand):
                 bad += 1
         return bad
 
     # ------------------------------------------------------------------ действия
-    def _cycle(self, emp, d: date):
+    def _allowed_codes(self, emp, slot: str) -> list[str]:
+        """Циклируемые коды для ячейки (emp, slot)."""
+        if self._is_legacy_project():
+            return list(emp.allowed_shift_codes(self.data))
+        return [t.code for t in self.data.templates_for_slot(slot, emp)]
+
+    def _cycle(self, emp, d: date, slot: str = "main"):
         """ЛКМ: перевод ячейки к следующему допустимому типу смены."""
         ym = self.ym()
-        cur, locked = self.data.get_cell(ym, emp.id, d.day)
-        allowed = list(emp.allowed_shift_codes())
+        cur, locked = self.data.get_cell(ym, emp.id, d.day, slot=slot)
+        allowed = self._allowed_codes(emp, slot)
         if not allowed:
-            show_errors(self, [f"{emp.name}: для него не задано допустимых типов смен."])
+            show_errors(self, [f"{emp.name}: для этой ячейки нет допустимых "
+                               "типов смен (проверьте должность, ставку и право "
+                               "на дежурства)."])
             return
         status = emp.status_on(d)
         if status != STATUS_OK:
@@ -208,32 +294,32 @@ class ScheduleTab(ttk.Frame):
         except ValueError:
             idx = -1
         nxt = allowed[(idx + 1) % len(allowed)]
-        warns = check_assignment(self.data, ym, emp, d, nxt)
+        warns = check_assignment(self.data, ym, emp, d, nxt, slot=slot)
         if warns:
             cont = self.app.confirm(
                 "\n\n".join(warns) + "\n\nВсё равно применить?",
                 title="Проверка допустимости")
             if not cont:
                 return
-        self.data.set_cell(ym, emp.id, d.day, nxt, locked=True)
+        self.data.set_cell(ym, emp.id, d.day, nxt, locked=True, slot=slot)
         self.app.mark_dirty()
         self.refresh()
 
-    def _clear_cell(self, emp, d: date):
+    def _clear_cell(self, emp, d: date, slot: str = "main"):
         ym = self.ym()
-        cur, _locked = self.data.get_cell(ym, emp.id, d.day)
+        cur, _locked = self.data.get_cell(ym, emp.id, d.day, slot=slot)
         if not cur:
             return
-        self.data.set_cell(ym, emp.id, d.day, None)
+        self.data.set_cell(ym, emp.id, d.day, None, slot=slot)
         self.app.mark_dirty()
         self.refresh()
 
-    def _toggle_lock(self, emp, d: date):
+    def _toggle_lock(self, emp, d: date, slot: str = "main"):
         ym = self.ym()
-        code, locked = self.data.get_cell(ym, emp.id, d.day)
+        code, locked = self.data.get_cell(ym, emp.id, d.day, slot=slot)
         if not code:
             return
-        self.data.set_cell(ym, emp.id, d.day, code, locked=not locked)
+        self.data.set_cell(ym, emp.id, d.day, code, locked=not locked, slot=slot)
         self.app.mark_dirty()
         self.refresh()
 

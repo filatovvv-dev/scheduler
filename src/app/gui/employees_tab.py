@@ -5,7 +5,9 @@ from __future__ import annotations
 import tkinter as tk
 from tkinter import ttk
 
-from app.models import PROFESSIONS, Employee, ProjectData
+from app.models import (
+    PROFESSIONS, SECONDARY_RATE_CHOICES, Employee, ProjectData,
+)
 from app.gui.common import RateCombo, fmt_date, show_errors
 from app.validation import validate_employee_basic
 
@@ -20,18 +22,22 @@ class EmployeesTab(ttk.Frame):
         left = ttk.LabelFrame(self, text="Список сотрудников", padding=6)
         left.pack(side="left", fill="both", expand=True, padx=(0, 8))
 
-        cols = ("name", "profession", "position", "rate", "flags")
+        cols = ("name", "profession", "position", "rate", "sec", "flags")
         self.tree = ttk.Treeview(left, columns=cols, show="headings",
                                  selectmode="browse")
-        headings = {"name": ("ФИО", 220), "profession": ("Профессия", 130),
-                    "position": ("Должность", 160), "rate": ("Ставка", 60),
-                    "flags": ("Особые условия", 220)}
+        headings = {"name": ("ФИО", 200), "profession": ("Профессия", 120),
+                    "position": ("Должность", 170),
+                    "rate": ("Осн. ставка", 70),
+                    "sec": ("Совм.", 60),
+                    "flags": ("Особые условия", 200)}
         for c in cols:
             self.tree.heading(c, text=headings[c][0])
             self.tree.column(c, width=headings[c][1],
-                             anchor="w" if c != "rate" else "center")
+                             anchor="w" if c not in ("rate", "sec") else "center")
         self.tree.pack(fill="both", expand=True)
         self.tree.bind("<<TreeviewSelect>>", self._on_select)
+        # двойной щелчок по строке открывает карточку (ТЗ v0.2, п. 6.2)
+        self.tree.bind("<Double-Button-1>", lambda e: self.edit_employee())
 
         btns = ttk.Frame(left)
         btns.pack(fill="x", pady=(6, 0))
@@ -43,7 +49,8 @@ class EmployeesTab(ttk.Frame):
             .pack(side="left", padx=2)
 
         # --- карточка сотрудника -------------------------------------------------
-        self.form = EmployeeForm(self, on_apply=self._apply_edits)
+        self.form = EmployeeForm(self, on_apply=self._apply_edits,
+                                 data=self.data)
 
     # ------------------------------------------------------------------ helpers
     def refresh(self):
@@ -62,9 +69,14 @@ class EmployeesTab(ttk.Frame):
                 flags.append("без суточных")
             if not e.active:
                 flags.append("не активен")
+            sec_lbl = "—"
+            if e.internal_part_time and e.secondary_rate is not None:
+                sec_lbl = f"{e.secondary_rate:g}"
+            if e.internal_part_time:
+                flags.append("внутр. совм.")
             self.tree.insert("", "end", iid=str(e.id), values=(
-                e.name, e.profession, e.position, f"{e.rate:g}",
-                ", ".join(flags)))
+                e.name, e.profession, e.position_name(self.data),
+                f"{e.rate:g}", sec_lbl, ", ".join(flags)))
         if sel_id is not None and self.data.employee_by_id(sel_id):
             self.tree.selection_set(str(sel_id))
 
@@ -153,8 +165,12 @@ class EmployeesTab(ttk.Frame):
 class EmployeeForm(ttk.LabelFrame):
     """Форма карточки сотрудника (используется и в диалоге, и на вкладке)."""
 
-    def __init__(self, master, title="Карточка сотрудника", on_apply=None):
+    OVERRIDE_CHOICES = ("по должности", "разрешить", "запретить")
+
+    def __init__(self, master, title="Карточка сотрудника", on_apply=None,
+                 data: ProjectData | None = None):
         super().__init__(master, text=title, padding=8)
+        self.app_data = data
         self.on_apply = on_apply
         grid = ttk.Frame(self)
         grid.pack(fill="both", expand=True)
@@ -162,6 +178,10 @@ class EmployeeForm(ttk.LabelFrame):
         self.var_name = tk.StringVar()
         self.var_position = tk.StringVar()
         self.var_prof = tk.StringVar(value=PROFESSIONS[0])
+        self._position_id: int | None = None
+        self._sec_position_id: int | None = None
+        self.var_internal = tk.BooleanVar(value=False)
+        self.var_override = tk.StringVar(value=self.OVERRIDE_CHOICES[0])
         self.var_external = tk.BooleanVar()
         self.var_narc = tk.BooleanVar()
         self.var_day_only = tk.BooleanVar()
@@ -179,10 +199,34 @@ class EmployeeForm(ttk.LabelFrame):
             r += 1
 
         row("ФИО:", ttk.Entry(grid, textvariable=self.var_name, width=32))
-        row("Профессия:", ttk.Combobox(grid, textvariable=self.var_prof,
-                                       values=PROFESSIONS, state="readonly"))
-        row("Должность:", ttk.Entry(grid, textvariable=self.var_position, width=32))
+        cmb_prof = ttk.Combobox(grid, textvariable=self.var_prof,
+                                values=PROFESSIONS, state="readonly")
+        cmb_prof.bind("<<ComboboxSelected>>",
+                      lambda e: self._reload_position_choices())
+        row("Профессия:", cmb_prof)
+        self.cmb_position = ttk.Combobox(grid, textvariable=self.var_position,
+                                         state="readonly", width=40)
+        row("Должность:", self.cmb_position)
+        self.cmb_position.bind("<<ComboboxSelected>>", self._on_pos_selected)
         row("Ставка:", self.cmb_rate)
+        # --- внутреннее совместительство (ТЗ v0.2, п. 6.2) ---------------
+        row("Внутреннее совместительство:",
+            ttk.Checkbutton(grid, variable=self.var_internal, text="да",
+                            command=self._toggle_internal))
+        self.var_sec_pos = tk.StringVar()
+        self.cmb_sec_pos = ttk.Combobox(grid, textvariable=self.var_sec_pos,
+                                        state="readonly", width=40)
+        row("Вторая должность:", self.cmb_sec_pos)
+        self.cmb_sec_pos.bind("<<ComboboxSelected>>", self._on_sec_selected)
+        self.var_sec_rate = tk.StringVar(value="0.5")
+        self.cmb_sec_rate = ttk.Combobox(
+            grid, textvariable=self.var_sec_rate, state="readonly", width=7,
+            values=[f"{r:g}" for r in SECONDARY_RATE_CHOICES])
+        row("Ставка по совм.:", self.cmb_sec_rate)
+        self.cmb_override = ttk.Combobox(grid, textvariable=self.var_override,
+                                         state="readonly", width=14,
+                                         values=list(self.OVERRIDE_CHOICES))
+        row("Право на дежурства:", self.cmb_override)
         row("Внешнее совместительство:",
             ttk.Checkbutton(grid, variable=self.var_external, text="да"))
         row("Допуск к наркотическим/сильнодействующим:",
@@ -206,6 +250,66 @@ class EmployeeForm(ttk.LabelFrame):
 
         self._widgets = [w for w in grid.winfo_children()]
 
+    # ---- справочник должностей ------------------------------------------
+    def _positions_for_profession(self):
+        data = self.app_data
+        if data is None:
+            return []
+        prof = self.var_prof.get()
+        return [p for p in data.settings.positions
+                if p.active and p.profession == prof]
+
+    def _reload_position_choices(self, keep_current=True):
+        cur_main = self.var_position.get() if keep_current else ""
+        cur_sec = self.var_sec_pos.get() if keep_current else ""
+        plist = self._positions_for_profession()
+        names = [p.name for p in plist]
+        self.cmb_position["values"] = names
+        if not any(p.id == self._position_id for p in plist):
+            if cur_main in names:
+                pos = next((p for p in plist if p.name == cur_main), None)
+                self._position_id = pos.id if pos else None
+            elif plist:
+                default = next((p for p in plist if p.is_default), plist[0])
+                self._position_id = default.id
+                cur_main = default.name
+            else:
+                self._position_id = None
+                cur_main = ""
+            self.var_position.set(cur_main)
+        sec_list = [p for p in plist]  # вторая должность — та же профессия не обязательна
+        if self.app_data is not None:
+            sec_list = [p for p in self.app_data.settings.positions if p.active]
+        snames = [p.name for p in sec_list]
+        self.cmb_sec_pos["values"] = snames
+        if not any(p.id == self._sec_position_id for p in sec_list):
+            if cur_sec in snames:
+                pos = next((p for p in sec_list if p.name == cur_sec), None)
+                self._sec_position_id = pos.id if pos else None
+            else:
+                self._sec_position_id = None
+                self.var_sec_pos.set("")
+        self._toggle_internal()
+
+    def _on_pos_selected(self, _e=None):
+        name = self.var_position.get()
+        for p in self._positions_for_profession():
+            if p.name == name:
+                self._position_id = p.id
+                break
+
+    def _on_sec_selected(self, _e=None):
+        name = self.var_sec_pos.get()
+        if self.app_data is not None:
+            pos = self.app_data.find_position_by_name(name)
+            self._sec_position_id = pos.id if pos else None
+
+    def _toggle_internal(self):
+        on = bool(self.var_internal.get())
+        st = "readonly" if on else "disabled"
+        self.cmb_sec_pos.configure(state=st)
+        self.cmb_sec_rate.configure(state=st)
+
     def set_enabled(self, enabled: bool):
         state = "normal" if enabled else "disabled"
         for w in self._widgets:
@@ -222,7 +326,22 @@ class EmployeeForm(ttk.LabelFrame):
     def load(self, emp: Employee):
         self.var_name.set(emp.name)
         self.var_prof.set(emp.profession)
-        self.var_position.set(emp.position)
+        self._position_id = emp.position_id
+        self._sec_position_id = emp.secondary_position_id
+        self.var_position.set(emp.position_name(self.app_data))
+        self.var_internal.set(bool(emp.internal_part_time))
+        self.var_sec_pos.set(
+            (self.app_data.position_by_id(emp.secondary_position_id).name
+             if (self.app_data is not None and emp.secondary_position_id is not None
+                 and self.app_data.position_by_id(emp.secondary_position_id))
+             else ""))
+        self.var_sec_rate.set(
+            f"{emp.secondary_rate:g}" if emp.secondary_rate is not None else "0.5")
+        ov = emp.can_do_shifts_override
+        self.var_override.set(
+            self.OVERRIDE_CHOICES[0] if ov is None
+            else (self.OVERRIDE_CHOICES[1] if ov else self.OVERRIDE_CHOICES[2]))
+        self._reload_position_choices()
         self.cmb_rate.set(f"{emp.rate:g}")
         self.var_external.set(emp.external_part_time)
         self.var_narc.set(emp.narcotics_access)
@@ -233,14 +352,21 @@ class EmployeeForm(ttk.LabelFrame):
         self.var_active.set(emp.active)
 
     def clear(self):
-        for v in (self.var_name, self.var_position, self.var_hired, self.var_fired):
+        for v in (self.var_name, self.var_position, self.var_hired,
+                  self.var_fired, self.var_sec_pos):
             v.set("")
+        self._position_id = None
+        self._sec_position_id = None
         self.var_prof.set(PROFESSIONS[0])
         self.cmb_rate.set("1")
+        self.var_internal.set(False)
+        self.var_sec_rate.set("0.5")
+        self.var_override.set(self.OVERRIDE_CHOICES[0])
         for v in (self.var_external, self.var_narc, self.var_day_only,
                   self.var_no_duty):
             v.set(False)
         self.var_active.set(True)
+        self._reload_position_choices(keep_current=False)
 
     def build_employee(self) -> tuple[Employee | None, list[str]]:
         from app.gui.common import parse_date_ru
@@ -254,8 +380,22 @@ class EmployeeForm(ttk.LabelFrame):
         errors: list[str] = []
         emp.name = self.var_name.get().strip()
         emp.profession = self.var_prof.get()
-        emp.position = self.var_position.get().strip()
+        emp.position = self.var_position.get().strip()  # legacy-текст
+        emp.position_id = self._position_id
         emp.rate = self.cmb_rate.get_rate()
+        emp.internal_part_time = bool(self.var_internal.get())
+        emp.secondary_position_id = (self._sec_position_id
+                                     if emp.internal_part_time else None)
+        try:
+            emp.secondary_rate = (float(self.var_sec_rate.get().replace(",", "."))
+                                  if emp.internal_part_time else None)
+        except ValueError:
+            emp.secondary_rate = None
+        ov = self.var_override.get()
+        emp.can_do_shifts_override = {
+            self.OVERRIDE_CHOICES[0]: None,
+            self.OVERRIDE_CHOICES[1]: True,
+            self.OVERRIDE_CHOICES[2]: False}.get(ov)
         emp.external_part_time = self.var_external.get()
         emp.narcotics_access = self.var_narc.get()
         emp.day_only = self.var_day_only.get()
@@ -269,7 +409,7 @@ class EmployeeForm(ttk.LabelFrame):
             emp.fired_from = parse_date_ru(self.var_fired.get())
         except ValueError as exc:
             errors.append(f"Дата увольнения: {exc}")
-        errors.extend(validate_employee_basic(emp))
+        errors.extend(validate_employee_basic(emp, self.app_data))
         return errors
 
 
@@ -282,7 +422,8 @@ class EmployeeDialog:
         dlg.title(title)
         dlg.transient(parent)
         dlg.grab_set()
-        frm = EmployeeForm(dlg, title="Параметры сотрудника")
+        frm = EmployeeForm(dlg, title="Параметры сотрудника",
+                           data=parent.data if hasattr(parent, "data") else None)
         frm.pack(fill="both", expand=True, padx=8, pady=8)
         if emp:
             frm.load(emp)

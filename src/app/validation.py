@@ -47,9 +47,7 @@ def validate_employee_basic(emp: Employee,
                 errors.append(
                     f"Профессия «{emp.profession}» не соответствует категории "
                     f"должности «{pos.name}» ({pos.profession}).")
-            if emp.rate == 1.5 and pos.category != "врач":
-                errors.append("Ставка 1,5 допустима только для врачей "
-                              "(категория должности «врач»).")
+
         if emp.internal_part_time:
             if emp.secondary_position_id is None:
                 errors.append("Внутреннее совместительство: не выбрана вторая "
@@ -57,9 +55,9 @@ def validate_employee_basic(emp: Employee,
             if emp.secondary_rate not in (0.25, 0.5):
                 errors.append("Внутреннее совместительство допускается только "
                               "на 0,25 или 0,5 ставки.")
-            elif float(emp.rate or 0) + float(emp.secondary_rate or 0) > 1.0 + 1e-9:
+            elif float(emp.rate or 0) + float(emp.secondary_rate or 0) > 1.5 + 1e-9:
                 errors.append("Суммарная ставка (основная + внутреннее "
-                              "совместительство) не может превышать 1.")
+                              "совместительство) превышает 1,5 — проверьте.")
             sec_pos = data.position_by_id(emp.secondary_position_id)
             if sec_pos is not None and not sec_pos.active:
                 errors.append(f"Вторая должность «{sec_pos.name}» выведена из "

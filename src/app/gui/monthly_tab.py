@@ -88,9 +88,9 @@ class MonthlyTab(ttk.Frame):
 
     # ------------------------------------------------------------------ список
     def refresh_employees(self):
-        emps = [e for e in self.data.employees]
-        self.cmb_emp["values"] = [f"{e.name} ({e.profession}) #{e.id}"
-                                  for e in emps]
+        emps = sorted(self.data.employees, key=lambda e: e.name)
+        self._monthly_employees = emps
+        self.cmb_emp["values"] = [f"{e.name} ({e.profession})" for e in emps]
         if emps:
             idx = self.cmb_emp.current()
             if idx < 0 or idx >= len(emps):
@@ -100,14 +100,11 @@ class MonthlyTab(ttk.Frame):
         self.refresh_periods()
 
     def selected_employee(self) -> Employee | None:
-        txt = self.cmb_emp.get()
-        if "#" not in txt:
+        emps = getattr(self, "_monthly_employees", [])
+        idx = self.cmb_emp.current()
+        if idx is None or idx < 0 or idx >= len(emps):
             return None
-        try:
-            eid = int(txt.rsplit("#", 1)[1])
-        except ValueError:
-            return None
-        return self.data.employee_by_id(eid)
+        return emps[idx]
 
     def current_month_bounds(self) -> tuple[date, date] | None:
         try:

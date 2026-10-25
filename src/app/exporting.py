@@ -295,7 +295,7 @@ def export_pdf(data: ProjectData, ym: str, path: str) -> None:
     pagesize = landscape(A3) if len(days) >= 29 else landscape(A4)
     usable = (pagesize[0] - 16 * mm)   # ширина без полей
     name_w = 45 * mm
-    sum_w = 16 * mm
+    sum_w = 8 * mm + 10 * mm + 10 * mm   # 28 мм — реальная сумма служебных колонок
     day_w = max(4.5, (usable - name_w - sum_w) / max(len(days), 1))
     col_w = [name_w] + [day_w] * len(days) + [8 * mm, 10 * mm, 10 * mm]
     ncol = len(header)

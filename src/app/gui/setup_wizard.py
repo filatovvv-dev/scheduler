@@ -102,7 +102,7 @@ class SetupWizard(tk.Toplevel):
         self.reconfigure = reconfigure
         self.applied = False
         self.title("Мастер первоначальной настройки")
-        self.geometry("760x600")
+        self.geometry("780x680")
         self.resizable(False, False)
         self.transient(parent)
         self.grab_set()
@@ -116,21 +116,25 @@ class SetupWizard(tk.Toplevel):
         frm = ttk.Frame(self, padding=10)
         frm.pack(fill="both", expand=True)
 
+        # --- Шаг 4 (упаковывается первым — фиксирован внизу окна) ------------
+        step4 = ttk.Frame(frm)
+        step4.pack(side="bottom", fill="x", **pad)
+
         # --- Шаг 1 -----------------------------------------------------------
         step1 = ttk.LabelFrame(frm, text="Шаг 1. Название организации", padding=10)
-        step1.pack(fill="x", **pad)
+        step1.pack(side="top", fill="x", **pad)
         self.var_hospital = tk.StringVar(value=prefill_hosp)
         self.var_department = tk.StringVar(value=prefill_dep)
         ttk.Label(step1, text="Название больницы:").grid(row=0, column=0, sticky="e")
-        ttk.Entry(step1, textvariable=self.var_hospital, width=60).grid(
-            row=0, column=1, sticky="w", pady=2)
+        entry_hospital = ttk.Entry(step1, textvariable=self.var_hospital, width=60)
+        entry_hospital.grid(row=0, column=1, sticky="w", pady=2)
         ttk.Label(step1, text="Название отделения:").grid(row=1, column=0, sticky="e")
         ttk.Entry(step1, textvariable=self.var_department, width=60).grid(
             row=1, column=1, sticky="w", pady=2)
 
         # --- Шаг 2 -----------------------------------------------------------
         step2 = ttk.LabelFrame(frm, text="Шаг 2. Справочник должностей", padding=10)
-        step2.pack(fill="both", expand=True, **pad)
+        step2.pack(side="top", fill="both", expand=True, **pad)
         self.var_use_defaults = tk.BooleanVar(value=True)
         ttk.Checkbutton(step2, text="Использовать предустановленные",
                         variable=self.var_use_defaults,
@@ -157,20 +161,19 @@ class SetupWizard(tk.Toplevel):
         step3 = ttk.LabelFrame(frm, text="Шаг 3. Производственный календарь "
                                         "(просмотр; редактирование — на вкладке «Настройки»)",
                                padding=10)
-        step3.pack(fill="x", **pad)
+        step3.pack(side="top", fill="x", **pad)
         self.lbl_cal = ttk.Label(step3, justify="left")
         self.lbl_cal.pack(anchor="w")
         self._render_calendar_info()
 
         # --- Шаг 4 -----------------------------------------------------------
-        step4 = ttk.Frame(frm)
-        step4.pack(fill="x", **pad)
         ttk.Button(step4, text="Начать работу", command=self._apply).pack(
             side="right")
         if self.reconfigure:
             ttk.Label(step4, foreground="#a00", text=(
                 "Внимание: справочники будут заменены выбранными значениями.")
             ).pack(side="left")
+        entry_hospital.focus_set()
 
     # ------------------------------------------------------------ helpers
     def _positions(self):

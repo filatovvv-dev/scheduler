@@ -11,8 +11,8 @@ from app.models import (
     ProjectData, month_name_ru, month_range,
 )
 from app.calendar_norm import (
-    is_pre_holiday, norm_for_employee, norm_summary_label,
-    shift_display_range,
+    combined_start_end, is_pre_holiday, norm_for_employee,
+    norm_summary_label, shift_display_range,
 )
 from app.scheduler import generate_schedule
 from app.gui.common import show_errors, show_warnings
@@ -43,6 +43,7 @@ class ScheduleTab(ttk.Frame):
         self.app = app
         self.data: ProjectData = app.data
         self._cells: dict[tuple[int, int], tk.Label] = {}
+        self._pending_after: dict[str, str] = {}  # виджет -> id отложенного клика
 
         top = ttk.Frame(self)
         top.pack(fill="x")
@@ -159,7 +160,18 @@ class ScheduleTab(ttk.Frame):
                         eh += emp.shift_hours(self.data, code, d)
                         if is_pre_holiday(self.data, d) \
                                 and tpl.shortenable:
-                            st, en = shift_display_range(self.data, tpl, d)
+                            st, en = None, None
+                            if slot == "sec":
+                                # парная смена: начало = конец основной смены
+                                main_c, _lk = self.data.get_cell(
+                                    ym, emp.id, d.day, slot="main")
+                                pair = (combined_start_end(
+                                    self.data, main_c, code, d)
+                                    if main_c else None)
+                                if pair:
+                                    st, en = pair
+                            if st is None:
+                                st, en = shift_display_range(self.data, tpl, d)
                             tip = f"{code}: {st}–{en} (предпраздничное сокращение)"
                             txt = code[:3] + "*"
                     else:
@@ -180,14 +192,14 @@ class ScheduleTab(ttk.Frame):
                     lbl.bind("<Leave>", lambda e: self._hide_tip())
                 lbl.grid(row=row, column=1 + j, sticky="nsew")
                 lbl.bind("<Button-1>",
-                         lambda e, emp_=emp, d_=d, slot_=slot:
-                         self._cycle(emp_, d_, slot_))
+                         lambda e, w=lbl, emp_=emp, d_=d, slot_=slot:
+                         self._on_single(w, emp_, d_, slot_))
                 lbl.bind("<Button-3>",
                          lambda e, emp_=emp, d_=d, slot_=slot:
                          self._clear_cell(emp_, d_, slot_))
                 lbl.bind("<Double-Button-1>",
-                         lambda e, emp_=emp, d_=d, slot_=slot:
-                         self._toggle_lock(emp_, d_, slot_))
+                         lambda e, w=lbl, emp_=emp, d_=d, slot_=slot:
+                         self._on_double(w, emp_, d_, slot_))
                 self._cells[(emp.id, d.day, slot)] = lbl
             grand_hours += eh
             norm = norm_for_employee(self.data, emp, ym) if slot == "main" else 0
@@ -272,6 +284,29 @@ class ScheduleTab(ttk.Frame):
         if self._is_legacy_project():
             return list(emp.allowed_shift_codes(self.data))
         return [t.code for t in self.data.templates_for_slot(slot, emp)]
+
+    def _cancel_pending(self, wid: str) -> None:
+        aid = self._pending_after.pop(wid, None)
+        if aid:
+            try:
+                self.after_cancel(aid)
+            except Exception:
+                pass
+
+    def _on_single(self, widget, emp, d: date, slot: str) -> None:
+        """Одиночный клик с задержкой: двойной клик отменяет его."""
+        wid = str(widget)
+        self._cancel_pending(wid)
+        self._pending_after[wid] = self.after(
+            250, lambda: self._do_cycle(wid, emp, d, slot))
+
+    def _do_cycle(self, wid: str, emp, d: date, slot: str) -> None:
+        self._pending_after.pop(wid, None)
+        self._cycle(emp, d, slot)
+
+    def _on_double(self, widget, emp, d: date, slot: str) -> None:
+        self._cancel_pending(str(widget))
+        self._toggle_lock(emp, d, slot)
 
     def _cycle(self, emp, d: date, slot: str = "main"):
         """ЛКМ: перевод ячейки к следующему допустимому типу смены."""

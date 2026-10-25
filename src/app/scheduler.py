@@ -219,6 +219,18 @@ def generate_schedule(data: ProjectData, ym: str,
             return True
         if code not in emp.allowed_shift_codes(data):
             return False
+        # сотрудники «только дневная работа» работают исключительно в
+        # рабочие дни производственного календаря (не в выходные,
+        # праздники и перенесённые выходные; предпраздничные — разрешены)
+        if not legacy and emp.day_only and not is_night_code(code):
+            cal = data.settings.production_calendar.get(day.year)
+            if day.weekday() >= 5:
+                return False
+            if cal is not None:
+                if day in cal.holidays or day in cal.transferred_days_off:
+                    return False
+            elif day.weekday() >= 5:
+                return False
         night = is_night_code(code)
         if night:
             # суточное дежурство: предыдущий и следующий дни должны быть
@@ -276,6 +288,25 @@ def generate_schedule(data: ProjectData, ym: str,
         step = len(pool)
         for i, e in enumerate(pool):
             slot_info[e.id] = (i, step)
+
+    def chosen_code_is_day(code: str) -> bool:
+        """Код — обычная дневная смена (не дежурство)."""
+        return bool(code) and not is_night_code(code)
+
+    def add_secondary_pair(emp: Employee, dnum: int) -> None:
+        """Поставить парную смену внутреннего совместительства в slot='sec'."""
+        if legacy or not (emp.internal_part_time
+                          and emp.secondary_position_id is not None
+                          and emp.secondary_rate):
+            return
+        main_c = grid.get((emp.id, dnum, "main"))
+        if not main_c or is_night_code(main_c):
+            return
+        sec = emp.combined_code(data)
+        if sec is None:
+            return
+        if can_take(emp, dnum, sec, slot="sec"):
+            assign(emp, dnum, sec, slot="sec")
 
     # ================= ПРОХОД 1: ночные дежурства ============================
     # Дежурство покрывает и день, и ночь. После суточного дежурства обязателен
@@ -362,6 +393,11 @@ def generate_schedule(data: ProjectData, ym: str,
                     continue
                 assign(emp, dnum, chosen)
                 already += 1
+                # --- парная смена внутреннего совместительства (пп. 4.4, 5.3):
+                # назначаем сразу в том же дне, пока часы основной смены
+                # учтены в норме; иначе Pass 3 блокируется «съеденной» нормой
+                if not legacy and chosen_code_is_day(chosen):
+                    add_secondary_pair(emp, dnum)
             if already < n_day:
                 note(f"{days[dnum-1].strftime('%d.%m')}: не удалось обеспечить "
                      f"дневное покрытие ({prof}): требуется {n_day}, "

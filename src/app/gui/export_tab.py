@@ -41,11 +41,9 @@ class ExportTab(ttk.Frame):
                    command=self.save_pdf).pack(side="left", padx=4)
         ttk.Button(row2, text="Сохранить как XLSX…",
                    command=self.save_xlsx).pack(side="left", padx=4)
-        ttk.Button(row2, text="Открыть файл после сохранения",
-                   command=lambda: self.var_open.set(True)).pack(side="left", padx=12)
         self.var_open = tk.BooleanVar(value=False)
-        ttk.Checkbutton(row2, text="открыть", variable=self.var_open)\
-            .pack(side="left")
+        ttk.Checkbutton(row2, text="Открыть файл после сохранения",
+                        variable=self.var_open).pack(side="left", padx=12)
 
         self.lbl_info = ttk.Label(self, foreground="#555", justify="left",
                                   wraplength=600)

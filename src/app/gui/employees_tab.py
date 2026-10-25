@@ -8,7 +8,7 @@ from tkinter import ttk
 from app.models import (
     PROFESSIONS, SECONDARY_RATE_CHOICES, Employee, ProjectData,
 )
-from app.gui.common import RateCombo, fmt_date, show_errors
+from app.gui.common import RateCombo, center_window, fmt_date, show_errors
 from app.validation import validate_employee_basic
 
 
@@ -176,6 +176,7 @@ class EmployeeForm(ttk.LabelFrame):
         grid.pack(fill="both", expand=True)
 
         self.var_name = tk.StringVar()
+        self.entry_name = ttk.Entry(grid, textvariable=self.var_name, width=32)
         self.var_position = tk.StringVar()
         self.var_prof = tk.StringVar(value=PROFESSIONS[0])
         self._position_id: int | None = None
@@ -198,7 +199,7 @@ class EmployeeForm(ttk.LabelFrame):
             widget.grid(row=r, column=1, columnspan=span, sticky="ew", pady=2)
             r += 1
 
-        row("ФИО:", ttk.Entry(grid, textvariable=self.var_name, width=32))
+        row("ФИО:", self.entry_name)
         cmb_prof = ttk.Combobox(grid, textvariable=self.var_prof,
                                 values=PROFESSIONS, state="readonly")
         cmb_prof.bind("<<ComboboxSelected>>",
@@ -258,6 +259,9 @@ class EmployeeForm(ttk.LabelFrame):
                     self._initial_states[w] = str(w.cget("state"))
             except tk.TclError:
                 pass
+        # заполняем список должностей по умолчанию (иначе комбобокс пуст
+        # при первом открытии диалога — замечание P1.2)
+        self._reload_position_choices(keep_current=False)
 
     # ---- справочник должностей ------------------------------------------
     def _positions_for_profession(self):
@@ -437,6 +441,8 @@ class EmployeeDialog:
         frm = EmployeeForm(dlg, title="Параметры сотрудника",
                            data=parent.data if hasattr(parent, "data") else None)
         frm.pack(fill="both", expand=True, padx=8, pady=8)
+        frm.entry_name.focus_set()
+        center_window(dlg, parent)
         if emp:
             frm.load(emp)
         tmp = Employee(id=0)

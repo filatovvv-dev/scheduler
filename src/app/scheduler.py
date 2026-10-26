@@ -13,26 +13,28 @@
 
 ПРОХОД 2 — дневное покрытие шаблонами смен (Д1, Д0.75, Д0.5 и др., п. 4.1).
 Дежурство засчитывается и за дневное присутствие. Учитываются отпуска,
-больничные, даты приёма/увольнения и месячная норма часов по производственному
-календарю (п. 3.3): rate × (раб.дни × 7,2 − предпраздничные).
+больничные, даты приёма/увольнения, рабочие дни производственного календаря
+(п. 3.3) и месячная норма часов: rate × (раб.дни × 7,2 − предпраздничные).
+В том же дне сразу ставится парная смена внутреннего совместительства
+(С0.5/С0.25, пп. 4.4, 5.3) — пока часы основной смены учтены в норме.
 
-ПРОХОД 3 (v0.2, пп. 4.4, 5.3) — внутреннее совместительство: сотрудникам со
-ставкой 1.0 + 0.5/0.25 в дни основной дневной смены в слот «sec» ставится
-парная смена С0.5/С0.25 (в отпуске/больничном — обе ячейки пусты).
+ПРОХОД 3 (страховка) — добавляет парные смены совмещения в дни, где они не
+поставлены (например, после ручных изменений основной строки); проверка
+выполняется по уже накопленным часам месяца.
 
 Ручные (заблокированные) ячейки сохраняются и не перезаписываются (п. 3.1.5);
 недопустимые ручные назначения помечаются предупреждением.
 
-Legacy-режим (проекты без справочника должностей, v0.1): используются старые
-коды Д/В/Н/С и константные нормы часов — для совместимости прежних тестов.
+Проекты в формате v0.1 перед использованием этого модуля мигрируются в схему
+v2 (models.ProjectData.migrate_v1_to_v2); отдельного legacy-режима генерации
+нет (ТЗ v0.2, п. 2.6).
 """
 from __future__ import annotations
 
 from .calendar_norm import monthly_norm_hours
 from .models import (
-    LEGACY_MONTHLY_NORM_HOURS, LEGACY_SHIFT_HOURS, SHIFT_SLOT_COMBINED,
-    SHIFT_SLOT_DUTY, Employee, ProjectData, STATUS_NAMES, STATUS_OK,
-    month_range,
+    SHIFT_SLOT_COMBINED, SHIFT_SLOT_DUTY, Employee, ProjectData, STATUS_NAMES,
+    STATUS_OK, month_range,
 )
 
 #: максимальное число последовательных рабочих дней (ТЗ v0.2, п. 5.7)
@@ -40,50 +42,12 @@ MAX_CONSECUTIVE_WORK_DAYS = 6
 
 
 def compute_needs(data: ProjectData, ym: str) -> dict[str, dict[str, int]]:
-    """Потребность отделения (одинакова для всех дней месяца).
-
-    Legacy-проекты (v0.1) используют три прежние профессии — потребность по
-    «буфетчику» игнорируется, если штат таких сотрудников не содержит
-    (иначе генератор честно предупредит о пустой должности в старом проекте).
-    """
-    demand = data.settings.demand
-    if _is_legacy_cached(data):
-        profs = {e.profession for e in data.employees if e.active}
-        demand = {p: v for p, v in demand.items() if p in profs}
-    return demand
+    """Потребность отделения (одинакова для всех дней месяца)."""
+    return data.settings.demand
 
 
-def _project_is_legacy(data: ProjectData) -> bool:
-    """True, если ни один активный сотрудник не ссылается на справочник
-    должностей (проект в формате v0.1)."""
-    emps = [e for e in data.employees if e.active]
-    if not emps:
-        return True
-    return all(e.is_legacy_mode(data) for e in emps)
-
-
-def _is_legacy_cached(data: ProjectData) -> bool:
-    """Кэш результата _project_is_legacy на уровне объекта данных (P2):
-    сбрасывается при изменении состава сотрудников или их свойств."""
-    emps = tuple(data.employees)
-    key = (id(data), len(emps), sum(1 for e in emps if e.active),
-           hash(tuple((e.position_id, e.profession) for e in emps)))
-    cache = getattr(data, "_legacy_cache", None)
-    if cache and cache[0] == key:
-        return cache[1]
-    val = _project_is_legacy(data)
-    try:
-        data._legacy_cache = (key, val)
-    except Exception:  # noqa: BLE001
-        pass
-    return val
-
-
-def _norm_base_for(data: ProjectData, emp: Employee, ym: str,
-                   legacy: bool) -> float:
+def _norm_base_for(data: ProjectData, emp: Employee, ym: str) -> float:
     """Месячная норма часов (без коэффициента переработки)."""
-    if legacy:
-        return LEGACY_MONTHLY_NORM_HOURS.get(emp.rate, 160)
     return monthly_norm_hours(data, emp.total_rate(), ym)
 
 
@@ -118,8 +82,6 @@ def apply_secondary_pairs(data: ProjectData, ym: str) -> list[str]:
     Возвращает список предупреждений.
     """
     warnings: list[str] = []
-    if _is_legacy_cached(data):
-        return warnings
     year, month = map(int, ym.split("-"))
     days_ = month_range(year, month)
     ndays = len(days_)
@@ -129,7 +91,7 @@ def apply_secondary_pairs(data: ProjectData, ym: str) -> list[str]:
         split_rows = (emp.internal_part_time
                       and emp.secondary_position_id is not None
                       and emp.secondary_rate)
-        norm_max = (_norm_base_for(data, emp, ym, False)
+        norm_max = (_norm_base_for(data, emp, ym)
                     * data.settings.overwork_factor)
         for dnum in range(1, ndays + 1):
             day = days_[dnum - 1]
@@ -207,7 +169,6 @@ def generate_schedule(data: ProjectData, ym: str,
     employees = [e for e in data.employees if e.active]
     demand = compute_needs(data, ym)
     warnings: list[str] = []
-    legacy = _is_legacy_cached(data)
 
     # ---- 1. Ручные (заблокированные) ячейки --------------------------------
     cells = data.month_cells(ym)
@@ -253,8 +214,6 @@ def generate_schedule(data: ProjectData, ym: str,
         """Ночное/суточное покрытие (нельзя ставить рядом обычную смену)."""
         if not code:
             return False
-        if legacy:
-            return code == "Н"
         tpl = data.shift_by_code(code)
         return bool(tpl and tpl.covers_night)
 
@@ -277,8 +236,6 @@ def generate_schedule(data: ProjectData, ym: str,
 
     def norm_base(emp: Employee) -> float:
         """Месячная норма часов (без коэффициента переработки)."""
-        if legacy:
-            return LEGACY_MONTHLY_NORM_HOURS.get(emp.rate, 160)
         return monthly_norm_hours(data, emp.total_rate(), ym)
 
     def norm_of(emp: Employee) -> float:
@@ -301,8 +258,6 @@ def generate_schedule(data: ProjectData, ym: str,
         codes = emp.duty_codes(data)
         if not codes:
             return None
-        if legacy:
-            return "Н" if "Н" in codes else None
         for prefer in ("С24", "ПН", "ПД", "В16"):
             if prefer in codes:
                 return prefer

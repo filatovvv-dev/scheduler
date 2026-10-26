@@ -45,10 +45,10 @@ SECONDARY_RATE_CHOICES = (0.25, 0.5)
 
 
 def is_legacy_profession(prof: str) -> bool:
-    """True для профессий v0.1 (врач/медсестра/санитар).
+    """Профессия из списка v0.1 (без «буфетчика»).
 
-    Тесты legacy-набора (17 тестов v0.1) используют поведение алгоритма в0.1;
-    проекты с новой профессией «буфетчик» и справочниками работают по v0.2.
+    Используется только миграцией v1→v2 (ТЗ v0.2, п. 2.6) для распознавания
+    старых проектов; в текущем режиме работы программы не применяется.
     """
     return prof in ("врач", "медсестра/медбрат", "санитар")
 
@@ -125,7 +125,8 @@ def default_shift_templates(start_id: int = 1) -> list["ShiftTemplate"]:
             for i, (c, n, s, e, h, l, p, ov, cn, sh) in enumerate(rows)]
 
 
-#: Устаревшие коды смен v0.1 -> коды шаблонов v0.2 (для миграции графиков)
+#: Устаревшие коды смен v0.1 -> коды шаблонов v0.2 (используются только
+#: миграцией графиков ProjectData.migrate_v1_to_v2, ТЗ v0.2 п. 2.6)
 LEGACY_SHIFT_MAP = {"Д": "Д1", "В": "ПД", "Н": "С24", "С": "Д0.5"}
 
 #: Максимально допустимые суммарные часы одной смены (для ручной проверки)
@@ -137,35 +138,23 @@ MAX_WORK_DAYS_PER_48H = 2
 #: Часов в рабочий день при 36-часовой неделе (полная ставка) — ТЗ v0.2, п. 3
 HOURS_PER_WORKDAY = 7.2
 
-#: Легенда «старых» кодов смен v0.1 (используются тестами и миграцией графиков;
-#: в новых графиках применяются коды шаблонов: Д1, Д0.75, Д0.5, С0.5, С0.25,
-#: ПД, ПН, С24, В16)
-LEGACY_SHIFT_NAMES = {"Д": "Дневная (12 ч)", "В": "Вечерняя (12 ч)",
-                      "Н": "Суточное дежурство (24 ч)", "С": "Сокращённая (6 ч)"}
-LEGACY_SHIFT_HOURS = {"Д": 12, "В": 12, "Н": 24, "С": 6}
-#: Месячная норма часов по ставке для legacy-тестов (в0.1); реальный расчёт —
-#: через calendar_norm.monthly_norm_hours (ТЗ v0.2, п. 3.3)
-LEGACY_MONTHLY_NORM_HOURS = {0.5: 80, 0.75: 120, 1.0: 160, 1.5: 240}
-
 
 def shift_names_map(data: "ProjectData | None" = None) -> dict[str, str]:
     """Легенда обозначений смен для экспорта/подсказок: активные шаблоны v0.2
-    (код → название), плюс legacy-коды v0.1."""
+    (код → название)."""
     out = {}
     if data is not None:
         for t in data.active_shift_templates():
             out[t.code] = t.name or t.code
-    out.update(LEGACY_SHIFT_NAMES)
     return out
 
 
 def shift_hours_map(data: "ProjectData | None" = None) -> dict[str, float]:
-    """Часы по коду смены (шаблоны v0.2 + legacy-коды v0.1)."""
+    """Часы по коду смены (активные шаблоны v0.2)."""
     out = {}
     if data is not None:
         for t in data.settings.shift_templates:
             out[t.code] = float(t.hours)
-    out.update(LEGACY_SHIFT_HOURS)
     return out
 
 STATUS_OK = "ok"
@@ -278,29 +267,49 @@ def _jan_holidays(year: int) -> list[date]:
 
 
 def default_production_calendar() -> dict[int, YearCalendar]:
-    """Стандартные календари 2026 и 2027 (ТЗ v0.2, п. 2.3).
+    """Стандартные календари 2026 и 2027 с учётом переносов выходных.
 
     Для остальных лет — пустой; пользователь заполняет на вкладке «Настройки».
+
+    2026. Переносы: 03.01 -> 09.01, 04.01 -> 31.12.
+    Выходные с учётом переносов: 01–11.01, 23.02, 09.03 (перенос с 08.03),
+    01.05, 11.05 (перенос с 09.05), 12.06, 04.11, 31.12.
+    Предпраздничные (сокращённые рабочие дни): 30.04, 08.05, 11.06, 03.11.
+
+    2027. Переносы: 02.01 -> 05.11, 03.01 -> 31.12, 20.02 -> 22.02.
+    Выходные с учётом переносов: 01–10.01, 21–23.02, 06–08.03, 01–03.05,
+    08–10.05, 12–14.06, 04–07.11, 31.12.
+    Предпраздничные: 20.02, 30.04, 11.06, 03.11.
     """
     c2026 = YearCalendar(
         year=2026,
-        holidays=_jan_holidays(2026) + [
-            date(2026, 2, 23), date(2026, 3, 8), date(2026, 5, 1),
-            date(2026, 5, 9), date(2026, 6, 12), date(2026, 11, 4)],
+        # нерабочие праздничные (с учётом переносов; 23.02 — понедельник)
+        holidays=[date(2026, 1, d) for d in range(1, 12)] + [
+            date(2026, 2, 23), date(2026, 3, 9), date(2026, 5, 1),
+            date(2026, 5, 11), date(2026, 6, 12), date(2026, 11, 4),
+            date(2026, 12, 31)],
         pre_holiday_dates=[
             date(2026, 4, 30), date(2026, 5, 8), date(2026, 6, 11),
             date(2026, 11, 3)],
+        transferred_days_off=[date(2026, 1, 9), date(2026, 3, 9),
+                              date(2026, 5, 11), date(2026, 12, 31)],
     )
     c2027 = YearCalendar(
         year=2027,
-        holidays=_jan_holidays(2027) + [
-            date(2027, 2, 23), date(2027, 3, 8), date(2027, 5, 1),
-            date(2027, 5, 9), date(2027, 6, 12), date(2027, 11, 4)],
+        # нерабочие праздничные (с учётом переносов)
+        holidays=[date(2027, 1, d) for d in range(1, 11)] + [
+            date(2027, 2, d) for d in range(21, 24)],
         pre_holiday_dates=[
             date(2027, 2, 20), date(2027, 4, 30), date(2027, 6, 11),
             date(2027, 11, 3)],
         transferred_working_days=[date(2027, 2, 20)],  # суббота работает
-        transferred_days_off=[date(2027, 2, 22)],      # понедельник отдыхает
+        transferred_days_off=[
+            date(2027, 2, 22),                            # понедельник отдыхает
+            date(2027, 3, 8),                             # воскресенье (перенос 08.03)
+            date(2027, 5, 10),                            # воскресенье (перенос 09.05)
+            date(2027, 11, 5), date(2027, 11, 6),         # сб/вс (перенос 02.01)
+            date(2027, 12, 31),                           # вс (перенос 03.01)
+        ],
     )
     return {2026: c2026, 2027: c2027}
 
@@ -486,19 +495,13 @@ class Employee:
 
     # ---- вспомогательное ----------------------------------------------------
     def position_name(self, data: "ProjectData | None" = None) -> str:
-        """Название должности: из справочника (v2), иначе legacy-текст."""
+        """Название должности из справочника (v2); если должность не найдена —
+        старая текстовая строка ``position`` (сохраняется миграцией v1→v2)."""
         if data is not None:
             pos = data.position_by_id(self.position_id)
             if pos:
                 return pos.name
         return self.position or ""
-
-    def is_legacy_mode(self, data: "ProjectData | None" = None) -> bool:
-        """Признак проекта v0.1: должность не выбрана из справочника и
-        profession — из старого списка (без «буфетчик»)."""
-        if data is None:
-            return is_legacy_profession(self.profession)
-        return self.position_id is None and is_legacy_profession(self.profession)
 
     def total_rate(self) -> float:
         """Суммарная ставка: основная + внутреннее совместительство."""
@@ -507,18 +510,9 @@ class Employee:
             r += float(self.secondary_rate)
         return r
 
-    def allowed_day_codes(self, data: "ProjectData | None" = None) -> tuple[str, ...]:
-        """Коды дневных шаблонов смен, доступных как основная смена.
-
-        Для legacy-проектов (v0.1) возвращает старые коды Д/В/С — совместимость
-        17 прежних тестов; для v2 — коды активных дневных шаблонов, подобранных
-        под ставку сотрудника.
-        """
-        if data is None or self.is_legacy_mode(data):
-            codes = ["Д", "В"] if self.rate in (1.0, 1.5) else ["Д", "С"]
-            if self.day_only:
-                codes = [c for c in codes if c != "В"]
-            return tuple(codes)
+    def allowed_day_codes(self, data: ProjectData) -> tuple[str, ...]:
+        """Коды дневных шаблонов смен, доступных как основная смена (ТЗ v0.2,
+        п. 4.1): коды активных дневных шаблонов, подобранных под ставку."""
         codes: list[str] = []
         for t in data.shift_templates():
             if not t.active or t.purpose != SHIFT_SLOT_DAY:
@@ -541,21 +535,10 @@ class Employee:
                 return t.code
         return None
 
-    def duty_codes(self, data: "ProjectData") -> tuple[str, ...]:
-        """Коды дежурств, доступные сотруднику (право по должности/override,
-        допуск к наркотикам, ограничения режима работы).
-
-        Legacy-режим (v0.1): «Н» доступен при ставке >= 1, без day_only/no_duty
-        и с допуском к наркотическим средствам; «В» — вечерняя смена.
-        """
-        if data is None or self.is_legacy_mode(data):
-            codes = []
-            if self.rate in (1.0, 1.5) and not self.day_only \
-                    and not self.no_duty and self.narcotics_access:
-                codes.append("Н")
-            if not self.day_only and self.rate in (1.0, 1.5):
-                codes.append("В")
-            return tuple(codes)
+    def duty_codes(self, data: ProjectData) -> tuple[str, ...]:
+        """Коды дежурств, доступные сотруднику: право по должности/override
+        (п. 2.5), допуск к наркотическим средствам, ограничения режима работы
+        (day_only, no_duty)."""
         if not self.can_do_shifts(data):
             return ()
         if not self.narcotics_access:
@@ -578,12 +561,11 @@ class Employee:
         if self.can_do_shifts_override is not None:
             return bool(self.can_do_shifts_override)
         if data is None:
-            # legacy-эвристика: полные ставки без ограничений режима
-            return self.rate in (1.0, 1.5) and not self.day_only
+            return False
         pos = data.position_by_id(self.position_id)
         return bool(pos and pos.can_do_shifts)
 
-    def allowed_shift_codes(self, data: "ProjectData | None" = None) -> tuple[str, ...]:
+    def allowed_shift_codes(self, data: ProjectData) -> tuple[str, ...]:
         """Все коды смен, допустимые сотруднику (дневные + дежурства), без дублей."""
         out: list[str] = []
         for c in (*self.allowed_day_codes(data), *self.duty_codes(data)):
@@ -591,18 +573,16 @@ class Employee:
                 out.append(c)
         return tuple(out)
 
-    def shift_hours(self, data: "ProjectData | None", code: str,
+    def shift_hours(self, data: ProjectData, code: str,
                     day: date | None = None) -> float:
         """Часы смены по шаблону; на предпраздничном рабочем дне сокращаемые
         шаблоны уменьшаются на величину своей ставки (ТЗ v0.2, п. 4.2)."""
-        if data is None or self.is_legacy_mode(data):
-            return float(LEGACY_SHIFT_HOURS.get(code, 0))
         tpl = data.shift_by_code(code)
         if tpl is None:
             return 0.0
         h = float(tpl.hours)
         if day is not None and tpl.shortenable and is_pre_holiday_date(data, day):
-            h -= _trim_for_rate(data, tpl)
+            h -= template_trim_hours(tpl)
         return max(h, 0.0)
 
     def can_work_on(self, day: date) -> bool:
@@ -627,10 +607,8 @@ class Employee:
         if not self.can_work_on(day):
             return False
         if self.day_only:
-            cal = None
-            if data is not None:
-                cal = data.settings.production_calendar.get(day.year) \
-                    or data.settings.production_calendar.get(str(day.year))
+            cal = data.settings.production_calendar.get(day.year) \
+                or data.settings.production_calendar.get(str(day.year))
             if day.weekday() >= 5:
                 # рабочая перенесённая суббота/воскресенье — всё же рабочий день
                 if not (cal and day in cal.transferred_working_days
@@ -651,11 +629,6 @@ class Employee:
             if p.start <= day <= p.end:
                 return STATUS_VACATION if p.kind == "vacation" else STATUS_SICK
         return STATUS_OK
-
-
-def _trim_for_rate(data: ProjectData, tpl: ShiftTemplate) -> float:
-    """Величина предпраздничного сокращения шаблона в часах (см. п. 4.2)."""
-    return template_trim_hours(tpl)
 
 
 def is_pre_holiday_date(data: ProjectData, d: date) -> bool:

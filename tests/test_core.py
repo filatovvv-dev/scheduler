@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -14,8 +15,12 @@ from datetime import date
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from app.calendar_norm import (  # noqa: E402
+    combined_start_end, monthly_norm_hours, shift_display_range,
+)
 from app.models import (  # noqa: E402
-    APP_COPYRIGHT, Employee, Period, ProjectData, Storage, default_demand,
+    APP_COPYRIGHT, Employee, Period, Position, ProjectData, Storage,
+    default_demand, to_iso,
 )
 from app.scheduler import employee_summary, generate_schedule  # noqa: E402
 from app.validation import check_assignment, validate_period  # noqa: E402
@@ -273,6 +278,313 @@ class TestExport(unittest.TestCase):
             with open(path, "rb") as f:
                 head = f.read(5)
             self.assertEqual(head, b"%PDF-")
+
+
+# ============================================================================
+# Тесты дельты v0.2 (ТЗ v0.2, раздел 8: обязательные тесты 8.1–8.10)
+# ============================================================================
+
+def make_project_v2() -> ProjectData:
+    """Проект в схеме v2 со справочниками и предустановленными должностями."""
+    data = ProjectData()
+    data.settings.hospital_name = 'ГБУЗ РК "Республиканская больница им. В.А. Баранова"'
+    data.settings.department_name = "Нейрохирургическое отделение"
+    data.ensure_positions_catalog()
+    data.ensure_shift_templates()
+    data.ensure_production_calendar()
+
+    def emp(name, pos_name, rate=1.0, **kw):
+        pos = data.find_position_by_name(pos_name)
+        assert pos is not None, pos_name
+        e = Employee(id=data.new_id(), name=name, profession=pos.profession,
+                     position_id=pos.id, rate=rate, **kw)
+        data.employees.append(e)
+        return e
+
+    # врачи-нейрохирурги с правом дежурств (в т.ч. допуск к Н/С24)
+    for n in ("Иванов И.И.", "Смирнов С.С.", "Орлов О.О.",
+              "Зайцев З.З.", "Волков В.В."):
+        emp(n, "врач-нейрохирург")
+    # палатные медсёстры (can_do_shifts=true)
+    for n in "АБВГДЕЖ":
+        emp(f"Медсестра {n}", "медсестра палатная")
+    # процедурные медсёстры (can_do_shifts=false) — под внутреннее совмещение
+    emp("Процедурная П.П.", "медсестра процедурной", day_only=True)
+    emp("Перевязочная Р.Р.", "медсестра перевязочной", day_only=True)
+    # палатные санитарки
+    for n in ("С1", "С2", "С3"):
+        emp(f"Санитарка {n}", "санитарка палатная", rate=0.75)
+    return data
+
+
+class TestMigrationV1ToV2(unittest.TestCase):
+    """Тест 8.1: миграция схемы v1 -> v2."""
+
+    def _raw_v1(self) -> dict:
+        data = ProjectData()
+        data.settings.department_name = "Старое отделение"
+        names = [("А А А", "врач", "главный врач"),
+                 ("Б Б Б", "врач", "терапевт"),          # нет в справочнике
+                 ("В В В", "медсестра/медбрат", "медсестра палатная"),
+                 ("Г Г Г", "медсестра/медбрат", ""),     # пусто -> по профессии
+                 ("Д Д Д", "санитар", "санитар")]
+        for name, prof, pos in names:
+            data.employees.append(Employee(
+                id=data.new_id(), name=name, profession=prof,
+                position=pos, rate=1.0))
+        raw = data.to_dict()
+        raw["schema_version"] = 1
+        return raw
+
+    def test_migration(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "data.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(self._raw_v1(), f, ensure_ascii=False)
+            storage = Storage(path)
+            data = storage.load()
+            # резервная копия создана
+            self.assertTrue(os.path.exists(storage._backup_path()))
+            # схема обновлена и сохранена
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["schema_version"], 2)
+            self.assertEqual(len(data.employees), 5)
+            # все сотрудники получили position_id из справочника
+            for e in data.employees:
+                pos = data.position_by_id(e.position_id)
+                self.assertIsNotNone(pos, f"{e.name}: position_id не назначен")
+                self.assertEqual(pos.profession, e.profession)
+            # «главный врач» не был в справочнике — создан новый
+            self.assertIsNotNone(data.find_position_by_name("главный врач"))
+            # существующие имена сопоставлены со справочником
+            ev = next(e for e in data.employees if e.name == "В В В")
+            self.assertEqual(data.position_by_id(ev.position_id).name,
+                             "медсестра палатная")
+            # поля совместительства сброшены
+            for e in data.employees:
+                self.assertFalse(e.internal_part_time)
+                self.assertIsNone(e.secondary_position_id)
+                self.assertIsNone(e.secondary_rate)
+                self.assertIsNone(e.can_do_shifts_override)
+            # demand содержит буфетчика
+            self.assertIn("буфетчик", data.settings.demand)
+            self.assertEqual(data.settings.demand["буфетчик"]["day"], 1)
+            # department_name сохранён, hospital_name пуст
+            self.assertEqual(data.settings.department_name, "Старое отделение")
+            self.assertEqual(data.settings.hospital_name, "")
+            # справочник должностей заполнен (>=12 предустановленных)
+            self.assertGreaterEqual(len(data.settings.positions), 12)
+            self.assertTrue(storage.migration_notes)
+
+
+class TestNormAndCalendar(unittest.TestCase):
+    """Тест 8.2: норма часов по производственному календарю (п. 3.3)."""
+
+    def setUp(self):
+        self.data = make_project_v2()
+
+    def test_norm_november_2026(self):
+        self.assertAlmostEqual(monthly_norm_hours(self.data, 1.0, "2026-11"),
+                               151.2, places=2)
+
+    def test_norm_april_2026(self):
+        self.assertAlmostEqual(monthly_norm_hours(self.data, 1.0, "2026-04"),
+                               157.4, places=2)
+        self.assertAlmostEqual(monthly_norm_hours(self.data, 0.5, "2026-04"),
+                               78.7, places=2)
+
+    def test_norm_february_2027(self):
+        # 20.02.2027 — рабочая суббота, 22.02.2027 — перенесённый выходной
+        self.assertAlmostEqual(monthly_norm_hours(self.data, 1.0, "2027-02"),
+                               150.2, places=2)
+
+    def test_norm_with_internal_part_time(self):
+        # норма считается от суммарной ставки (п. 3.3)
+        self.assertAlmostEqual(
+            monthly_norm_hours(self.data, 1.0 + 0.5, "2026-11"),
+            round(1.5 * 21 * 7.2, 2), places=2)
+
+
+class TestPreHolidayShortening(unittest.TestCase):
+    """Тест 8.3: предпраздничное сокращение смен (п. 4.2)."""
+
+    def setUp(self):
+        self.data = make_project_v2()
+        self.day = date(2026, 4, 30)   # предпраздничный рабочий день
+
+    def test_d1_shortened(self):
+        tpl = self.data.shift_by_code("Д1")
+        rng = shift_display_range(self.data, tpl, self.day)
+        self.assertEqual(rng, ("08:00", "14:42"))
+        self.assertAlmostEqual(tpl.shortened_hours(self.day, self.data),
+                               6.2, places=2)
+
+    def test_d05_solo_shortened(self):
+        tpl = self.data.shift_by_code("Д0.5")
+        rng = shift_display_range(self.data, tpl, self.day)
+        self.assertEqual(rng, ("15:42", "18:48"))
+
+    def test_s24_not_shortened(self):
+        tpl = self.data.shift_by_code("С24")
+        rng = shift_display_range(self.data, tpl, self.day)
+        self.assertEqual(rng, ("08:00", "08:00"))
+        self.assertAlmostEqual(tpl.hours, 24.0, places=2)
+
+    def test_internal_pair_on_pre_holiday(self):
+        rng = combined_start_end(self.data, "Д1", "С0.5", self.day)
+        self.assertEqual(rng, ("14:42", "17:48"))
+
+
+class TestInternalPartTimeGeneration(unittest.TestCase):
+    """Тесты 8.4–8.7: внутреннее совместительство и право на дежурства."""
+
+    YM = "2026-11"
+
+    def _grid(self, data):
+        grid = {}
+        for key, val in data.month_cells(self.YM).items():
+            parts = key.split(":")
+            slot = parts[2] if len(parts) > 2 else "main"
+            if val.get("code"):
+                grid[(int(parts[0]), int(parts[1]), slot)] = val["code"]
+        return grid
+
+    def test_internal_part_time_paired_shifts(self):
+        """8.4: после generate в main стоит Д*, в sec — С0.5; отпуск снимает обе."""
+        data = make_project_v2()
+        ms_proc = data.find_position_by_name("медсестра процедурной")
+        ms_palat = data.find_position_by_name("медсестра палатная")
+        e = Employee(id=data.new_id(), name="Совместитель К.К.",
+                     profession="медсестра/медбрат", position_id=ms_palat.id,
+                     rate=1.0, internal_part_time=True,
+                     secondary_position_id=ms_proc.id, secondary_rate=0.5)
+        data.employees.append(e)
+        warnings = generate_schedule(data, self.YM)
+        self.assertEqual([w for w in warnings if "не удалось" in w], [])
+        grid = self._grid(data)
+        main_days = sorted(d for (eid, d, s), c in grid.items()
+                           if eid == e.id and s == "main" and c == "Д1")
+        sec_days = sorted(d for (eid, d, s), c in grid.items()
+                          if eid == e.id and s == "sec"
+                          and c in ("С0.5", "С0.25"))
+        self.assertTrue(main_days, "нет основных дневных смен")
+        self.assertEqual(main_days, sec_days,
+                         "парные смены совмещения должны повторять основную")
+        # отпуск снимает обе смены
+        e.periods.append(Period(kind="отпуск", start=date(2026, 11, 10),
+                                end=date(2026, 11, 16)))
+        generate_schedule(data, self.YM)
+        grid = self._grid(data)
+        for dnum in range(10, 17):
+            self.assertNotIn((e.id, dnum, "main"), grid)
+            self.assertNotIn((e.id, dnum, "sec"), grid)
+
+    def test_ward_nurse_combined_single_row(self):
+        """8.5: палатная м/с с внутр. совм. — одна строка, Д1 и С24, норма 1.5*21*7.2."""
+        from app.calendar_norm import norm_for_employee
+        data = make_project_v2()
+        ms_palat = data.find_position_by_name("медсестра палатная")
+        e = Employee(id=data.new_id(), name="Палатная Совмещённая",
+                     profession="медсестра/медбрат", position_id=ms_palat.id,
+                     rate=1.0, internal_part_time=True,
+                     secondary_position_id=ms_palat.id, secondary_rate=0.5)
+        data.employees.append(e)
+        rows = [r for r in data.schedule_rows(self.YM) if r["emp"].id == e.id]
+        self.assertEqual(len(rows), 1, "объединённая строка для палатной м/с")
+        codes = e.allowed_shift_codes(data)
+        self.assertIn("Д1", codes)
+        self.assertIn("С24", codes)
+        self.assertAlmostEqual(norm_for_employee(data, e, self.YM),
+                               round(1.5 * 21 * 7.2, 2), places=2)
+
+    def test_ward_nurse_without_part_time_no_s24_from_generation(self):
+        """8.6: палатная м/с без внутр. совм. — С24 не появляется при ставке < 1."""
+        data = make_project_v2()
+        ms_palat = data.find_position_by_name("медсестра палатная")
+        e = Employee(id=data.new_id(), name="Палатная Половинная",
+                     profession="медсестра/медбрат", position_id=ms_palat.id,
+                     rate=0.5)
+        data.employees.append(e)
+        generate_schedule(data, self.YM)
+        grid = self._grid(data)
+        self.assertNotIn("С24", [c for (eid, _d, _s), c in grid.items()
+                                 if eid == e.id])
+
+    def test_can_do_shifts_override(self):
+        """8.7: can_do_shifts=false -> С24 нет; override=True -> есть; None -> наследует."""
+        data = make_project_v2()
+        ms_proc = data.find_position_by_name("медсестра процедурной")
+        self.assertFalse(ms_proc.can_do_shifts)
+        e = Employee(id=data.new_id(), name="Процедурная М.М.",
+                     profession="медсестра/медбрат", position_id=ms_proc.id,
+                     rate=1.0)
+        data.employees.append(e)
+        self.assertNotIn("С24", e.duty_codes(data))       # наследует false
+        e.can_do_shifts_override = True
+        self.assertIn("С24", e.duty_codes(data))          # разрешено override
+        e.can_do_shifts_override = False
+        self.assertNotIn("С24", e.duty_codes(data))       # запрещено явно
+        e.can_do_shifts_override = None
+        self.assertNotIn("С24", e.duty_codes(data))       # снова по должности
+
+
+class TestExportV2(unittest.TestCase):
+    """Тест 8.9: экспорт — hospital_name, две строки совместителя, норма."""
+
+    def test_export_contains_new_elements(self):
+        from app.exporting import export_xlsx
+        data = make_project_v2()
+        ms_proc = data.find_position_by_name("медсестра процедурной")
+        ms_palat = data.find_position_by_name("медсестра палатная")
+        e = Employee(id=data.new_id(), name="Совместитель Т.Т.",
+                     profession="медсестра/медбрат", position_id=ms_palat.id,
+                     rate=1.0, internal_part_time=True,
+                     secondary_position_id=ms_proc.id, secondary_rate=0.5)
+        data.employees.append(e)
+        ym = "2026-11"
+        generate_schedule(data, ym)
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "g.xlsx")
+            export_xlsx(data, ym, path)
+            from openpyxl import load_workbook
+            ws = load_workbook(path).active
+            flat = [str(c.value) for row in ws.iter_rows()
+                    for c in row if c.value is not None]
+            joined = "\n".join(flat)
+            self.assertIn("Республиканская больница им. В.А. Баранова", joined)
+            self.assertIn("Нейрохирургическое отделение", joined)
+            self.assertTrue(any("(осн.)" in s for s in flat),
+                            "нет строки «ФИО (осн.)»")
+            self.assertTrue(any("(совм.)" in s for s in flat),
+                            "нет строки «ФИО (совм.)»")
+            self.assertIn("Ноябрь", joined)
+            # сводка «часы / норма»
+            self.assertTrue(any("/" in s and "ч" in s.lower() for s in flat))
+
+
+class TestLegacyDayOnlyRegression(unittest.TestCase):
+    """P0.1 (legacy-страховка): дневной сотрудник не работает в выходные/праздники."""
+
+    def test_day_only_no_weekends_or_holidays(self):
+        data = make_project_v2()
+        # единственный day_only сотрудник (процедурная м/с) — проверим его сетку
+        e = next(emp for emp in data.employees if emp.day_only)
+        ym = "2026-11"
+        generate_schedule(data, ym)
+        for key, val in data.month_cells(ym).items():
+            parts = key.split(":")
+            slot = parts[2] if len(parts) > 2 else "main"
+            if int(parts[0]) != e.id or slot != "main" or not val.get("code"):
+                continue
+            d = date(2026, 11, int(parts[1]))
+            self.assertLess(d.weekday(), 5, f"выходной {d}: смена назначена")
+            cal = data.settings.production_calendar.get(2026)
+            self.assertNotIn(d, cal.holidays, f"праздник {d}: смена назначена")
+            self.assertNotIn(d, cal.transferred_days_off)
+
+
+# Тест 8.8 (двойной клик открывает карточку) покрывается GUI smoke-тестом:
+# эмуляция <Double-Button-1> требует запущенного Tk-приложения.
 
 
 if __name__ == "__main__":

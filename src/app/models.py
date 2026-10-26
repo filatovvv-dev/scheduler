@@ -615,6 +615,32 @@ class Employee:
             return False
         return True
 
+    def is_working_day_for(self, data: "ProjectData", day: date) -> bool:
+        """Доступен ли день для планирования смен сотрудника.
+
+        Дополнительно к can_work_on: сотрудники «только дневная работа» не
+        планируются в выходные и праздничные дни производственного календаря
+        (ТЗ v0.2; замечание P0.1 smoke-теста). Предпраздничные рабочие дни
+        разрешены — смена в них сокращается (п. 4.2). Ночные дежурства
+        круглосуточного покрытия на «только дневную» не распространяются.
+        """
+        if not self.can_work_on(day):
+            return False
+        if self.day_only:
+            cal = None
+            if data is not None:
+                cal = data.settings.production_calendar.get(day.year) \
+                    or data.settings.production_calendar.get(str(day.year))
+            if day.weekday() >= 5:
+                # рабочая перенесённая суббота/воскресенье — всё же рабочий день
+                if not (cal and day in cal.transferred_working_days
+                        and day not in cal.holidays):
+                    return False
+            if cal is not None and (day in cal.holidays
+                                    or day in cal.transferred_days_off):
+                return False
+        return True
+
     def status_on(self, day: date) -> str:
         """Статус дня: отпуск/больничный/не принят/уволен/рабочий."""
         if self.hired_from and day < self.hired_from:
@@ -916,6 +942,9 @@ class ProjectData:
                         f"Должность «{pname}» не найдена в справочнике — "
                         f"добавлена автоматически (профессия «{emp.profession}», "
                         f"дежурства: {'да' if can_shifts else 'нет'}).")
+                if pos is None and not pname:
+                    # пустая строка должности — должность по умолчанию профессии
+                    pos = data.default_position(emp.profession)
                 if pos is not None:
                     emp.position_id = pos.id
                 # п. 2.6.4

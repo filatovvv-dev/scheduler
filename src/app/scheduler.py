@@ -339,6 +339,10 @@ def generate_schedule(data: ProjectData, ym: str,
         day = days[dnum - 1]
         if not emp.can_work_on(day) or emp.status_on(day) != STATUS_OK:
             return False
+        # «только дневная работа» — не планируется в выходные/праздники (P0.1);
+        # дежурства с ночным покрытием это ограничение не снимают
+        if not is_night_code(code) and not emp.is_working_day_for(data, day):
+            return False
         if (emp.id, dnum, slot) in grid:
             return False
         prev_main = grid.get((emp.id, dnum - 1, "main"))

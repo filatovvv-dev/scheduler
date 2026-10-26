@@ -10,9 +10,17 @@ from datetime import date
 
 from .calendar_norm import combined_start_end, monthly_norm_hours
 from .models import (
-    SHIFT_SLOT_DUTY, Employee, ProjectData, STATUS_OK, month_range,
-    periods_overlap, PROFESSION_SHORT,
+    SHIFT_SLOT_COMBINED, SHIFT_SLOT_DUTY, SHIFT_SLOT_DAY, Employee,
+    ProjectData, STATUS_OK, month_range, periods_overlap, PROFESSION_SHORT,
 )
+
+
+def is_night_shift_code(data: ProjectData, code: str | None) -> bool:
+    """Код относится к активному шаблону с ночным покрытием (дежурство)."""
+    if not code:
+        return False
+    t = data.shift_by_code(code)
+    return bool(t and t.covers_night)
 
 
 def validate_employee_basic(emp: Employee,
@@ -121,15 +129,27 @@ def check_assignment(data: ProjectData, ym: str, emp: Employee, day: date,
             warns.append(f"{emp.name}: в день дежурства совмещение "
                          "не ставится.")
         tpl = data.shift_by_code(code)
-        if tpl is None or tpl.purpose != SHIFT_SLOT_DAY:
+        if tpl is None or tpl.purpose != SHIFT_SLOT_COMBINED:
             warns.append(f"{emp.name}: код «{code}» не является активным "
-                         "дневным шаблоном смен.")
-        elif emp.secondary_rate and abs(tpl.hours -
-                                        emp.secondary_rate * 7.2) > 0.01:
-            warns.append(f"{emp.name}: шаблон «{code}» не соответствует "
-                         f"ставке совмещения {emp.secondary_rate:g} "
-                         "(ожидается С0.5 при 0,5 или С0.25 при 0,25).")
+                         "шаблоном парной смены внутреннего совместительства "
+                         "(С0.5/С0.25).")
+        elif emp.secondary_rate:
+            want = {0.5: "С0.5", 0.25: "С0.25"}.get(float(emp.secondary_rate))
+            if want is not None and code != want:
+                warns.append(f"{emp.name}: шаблон «{code}» не соответствует "
+                             f"ставке совмещения {emp.secondary_rate:g} "
+                             "(ожидается С0.5 при 0,5 или С0.25 при 0,25).")
     else:
+        if not emp.can_work_on(day):
+            warns.append(f"{emp.name}: день вне периода работы сотрудника "
+                         "(приём/увольнение/неактивен).")
+        elif (emp.day_only and not is_night_shift_code(data, code)
+              and not emp.is_working_day_for(data, day)):
+            # P0.1: «только дневная работа» — планирование только в рабочие
+            # дни производственного календаря (выходные/праздники запрещены)
+            warns.append(f"{emp.name}: сотрудник работает только в дневное "
+                         "время — назначение недоступно в выходной/"
+                         "праздничный день.")
         if code not in emp.allowed_shift_codes(data):
             reasons = []
             if emp.rate in (0.5, 0.75) and code in ("С24", "ПН", "В16"):

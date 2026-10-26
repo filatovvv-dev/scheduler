@@ -7,29 +7,22 @@ from datetime import date
 from tkinter import ttk
 
 from app.models import (
-    LEGACY_SHIFT_HOURS, SHIFT_SLOT_DAY, SHIFT_SLOT_DUTY, STATUS_OK,
+    SHIFT_SLOT_DAY, SHIFT_SLOT_DUTY, STATUS_OK,
     ProjectData, month_name_ru, month_range,
 )
 from app.calendar_norm import (
     combined_start_end, is_pre_holiday, norm_for_employee,
     norm_summary_label, shift_display_range,
 )
-from app.scheduler import generate_schedule
+from app.scheduler import apply_secondary_pairs, generate_schedule
 from app.gui.common import show_errors, show_warnings
 from app.validation import check_assignment
 
 STATUS_MARK = {"vacation": "ОТ", "sick": "Б", "hired": "—", "fired": "ув"}
 
-CELL_COLORS = {
-    "Д": "#cfe6ff",   # дневная (legacy)
-    "В": "#ffe9c9",   # вечерняя (legacy)
-    "Н": "#d8f0cf",   # суточное дежурство (legacy)
-    "С": "#ece0fa",   # сокращённая (legacy)
-    # v0.2 — шаблоны
-    "Д1": "#cfe6ff", "Д0.75": "#cfe6ff", "Д0.5": "#cfe6ff",
-    "С0.5": "#ece0fa", "С0.25": "#ece0fa",
-    "ПД": "#ffe9c9", "ПН": "#ffd6cc", "С24": "#d8f0cf", "В16": "#ffdfba",
-}
+#: цвета ячеек по назначению шаблона (ТЗ v0.2, п. 4.1); неизвестные коды —
+#: белый фон
+CELL_COLORS: dict[str, str] = {}
 DAY_COLOR, DUTY_COLOR, COMBINED_COLOR = "#cfe6ff", "#d8f0cf", "#ece0fa"
 ALT_ROW_BG = "#f4f7fb"
 LOCKED_BORDER = "#e07b39"
@@ -123,8 +116,7 @@ class ScheduleTab(ttk.Frame):
                   relief="solid", width=28, anchor="w").grid(row=0, column=0,
                                                              sticky="nsew")
         for j, d in enumerate(days):
-            txt = str(d.day) + ("*" if not self._is_legacy_project()
-                                and is_pre_holiday(self.data, d) else "")
+            txt = str(d.day) + ("*" if is_pre_holiday(self.data, d) else "")
             lbl = tk.Label(self.inner, text=txt, width=4,
                            relief="solid", bd=1, font=("", 8, "bold"),
                            bg=WEEKEND_BG if d.weekday() >= 5 else "#dbe7f5")
@@ -175,8 +167,11 @@ class ScheduleTab(ttk.Frame):
                             tip = f"{code}: {st}–{en} (предпраздничное сокращение)"
                             txt = code[:3] + "*"
                     else:
-                        bg = CELL_COLORS.get(code, "#ffffff")
-                        eh += LEGACY_SHIFT_HOURS.get(code, 0)
+                        # код не найден в справочнике шаблонов — розовый фон,
+                        # в часы не учитывается (виден пользователю как ошибка)
+                        bg = "#f8d7da"
+                        tip = (f"{code}: шаблон смены не найден в справочнике "
+                               "— исправьте назначение.")
                 elif status != STATUS_OK:
                     txt = STATUS_MARK.get(status, "")
                     bg = BLOCKED_BG

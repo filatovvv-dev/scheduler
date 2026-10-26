@@ -295,10 +295,11 @@ def default_production_calendar() -> dict[int, YearCalendar]:
     01.05, 11.05 (перенос с 09.05), 12.06, 04.11, 31.12.
     Предпраздничные (сокращённые рабочие дни): 30.04, 08.05, 11.06, 03.11.
 
-    2027. Переносы: 02.01 -> 05.11, 03.01 -> 31.12, 20.02 -> 22.02.
-    Выходные с учётом переносов: 01–10.01, 21–23.02, 06–08.03, 01–03.05,
-    08–10.05, 12–14.06, 04–07.11, 31.12.
-    Предпраздничные: 20.02, 30.04, 11.06, 03.11.
+    2027. Переносы: 02.01 -> 05.11, 03.01 -> 31.12, 08.03 -> 09.03,
+    09.05 -> 11.05, 20.02 -> 22.02 (рабочая суббота).
+    Выходные с учётом переносов: 01–10.01, 21–23.02, 09.03, 01.05, 11.05,
+    12.06, 04–07.11, 31.12.
+    Предпраздничные: 20.02, 30.04, 08.05, 11.06, 03.11.
     """
     c2026 = YearCalendar(
         year=2026,
@@ -317,15 +318,16 @@ def default_production_calendar() -> dict[int, YearCalendar]:
         year=2027,
         # нерабочие праздничные (с учётом переносов)
         holidays=[date(2027, 1, d) for d in range(1, 11)] + [
-            date(2027, 2, d) for d in range(21, 24)],
+            date(2027, 2, d) for d in range(21, 24)],   # 21–23.02 (перенос)
         pre_holiday_dates=[
-            date(2027, 2, 20), date(2027, 4, 30), date(2027, 6, 11),
+            date(2027, 2, 20),                          # раб. суббота, -1 ч
+            date(2027, 4, 30), date(2027, 5, 8), date(2027, 6, 11),
             date(2027, 11, 3)],
-        transferred_working_days=[date(2027, 2, 20)],  # суббота работает
+        transferred_working_days=[date(2027, 2, 20)],   # суббота работает
         transferred_days_off=[
             date(2027, 2, 22),                            # понедельник отдыхает
-            date(2027, 3, 8),                             # воскресенье (перенос 08.03)
-            date(2027, 5, 10),                            # воскресенье (перенос 09.05)
+            date(2027, 3, 9),                             # понедельник (перенос 08.03)
+            date(2027, 5, 11),                            # вторник (перенос 09.05)
             date(2027, 11, 5), date(2027, 11, 6),         # сб/вс (перенос 02.01)
             date(2027, 12, 31),                           # вс (перенос 03.01)
         ],
@@ -531,17 +533,30 @@ class Employee:
 
     def allowed_day_codes(self, data: ProjectData) -> tuple[str, ...]:
         """Коды дневных шаблонов смен, доступных как основная смена (ТЗ v0.2,
-        п. 4.1): коды активных дневных шаблонов, подобранных под ставку."""
+        п. 4.1): активные дневные шаблоны, подобранные под ставку.
+
+        Подбор по длительности: шаблон ~7,2 ч доступен при ставке 1.0/1.5,
+        ~5,4 ч — при 0.75, ~3,6 ч — при 0.5; более длинные дневные шаблоны
+        доступны при любой полной ставке. Пользовательские дневные шаблоны
+        без привязки к стандартной длительности считаются общими.
+        """
         codes: list[str] = []
-        for t in data.shift_templates():
-            if not t.active or t.purpose != SHIFT_SLOT_DAY:
+        r = float(self.rate or 0)
+        for t in data.active_shift_templates():
+            if t.purpose != SHIFT_SLOT_DAY:
                 continue
-            if t.hours >= 6.0 and self.rate in (1.0, 1.5):
-                codes.append(t.code)
-            elif abs(t.hours - 5.4) < 1e-6 and self.rate == 0.75:
-                codes.append(t.code)
-            elif abs(t.hours - 3.6) < 1e-6 and self.rate == 0.5:
-                codes.append(t.code)
+            h = float(t.hours)
+            if abs(h - 5.4) < 1e-6:
+                if r >= 0.75:
+                    codes.append(t.code)
+            elif abs(h - 3.6) < 1e-6:
+                if abs(r - 0.5) < 1e-9:
+                    codes.append(t.code)
+            elif h <= 6.0:
+                continue          # короткие «приходящие» — только для 0.5
+            else:
+                if r >= 1.0:
+                    codes.append(t.code)
         return tuple(codes)
 
     def combined_code(self, data: ProjectData) -> str | None:
@@ -562,13 +577,18 @@ class Employee:
             return ()
         if not self.narcotics_access:
             return ()
+        r = float(self.rate or 0)
         codes = []
-        for t in data.shift_templates():
-            if not t.active or t.purpose != SHIFT_SLOT_DUTY:
+        for t in data.active_shift_templates():
+            if t.purpose != SHIFT_SLOT_DUTY:
                 continue
             if self.day_only and t.covers_night:
                 continue
             if self.no_duty and t.hours >= 24 - 1e-9:
+                continue
+            # суточные дежурства (>=24 ч) — только при полной ставке (ТЗ v0.2,
+            # п. 4.1; тест 8.6): совместитель/неполная ставка сутки не берёт
+            if t.hours >= 24 - 1e-9 and r < 1.0:
                 continue
             codes.append(t.code)
         return tuple(codes)
@@ -584,8 +604,10 @@ class Employee:
         pos = data.position_by_id(self.position_id)
         return bool(pos and pos.can_do_shifts)
 
-    def allowed_shift_codes(self, data: ProjectData) -> tuple[str, ...]:
+    def allowed_shift_codes(self, data: "ProjectData | None" = None) -> tuple[str, ...]:
         """Все коды смен, допустимые сотруднику (дневные + дежурства), без дублей."""
+        if data is None:
+            return ()
         out: list[str] = []
         for c in (*self.allowed_day_codes(data), *self.duty_codes(data)):
             if c not in out:

@@ -970,6 +970,21 @@ class ProjectData:
             "next_id": self._next_id,
         }
 
+    def to_raw_v1(self) -> dict:
+        """Словарь в формате схемы v1 (для тестов миграции и ручного
+        отката). Старые сотрудники сохраняются с текстовым ``position``."""
+        return {
+            "schema_version": 1,
+            "settings": {
+                "department_name": self.settings.department_name,
+                "demand": self.settings.demand,
+                "overwork_factor": self.settings.overwork_factor,
+            },
+            "employees": [e.to_dict() for e in self.employees],
+            "schedules": self.schedules,
+            "next_id": self._next_id,
+        }
+
     @classmethod
     def from_dict(cls, d: dict) -> "ProjectData":
         data = cls()

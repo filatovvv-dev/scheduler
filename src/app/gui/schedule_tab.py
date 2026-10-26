@@ -338,6 +338,11 @@ class ScheduleTab(ttk.Frame):
                 return
         self.data.set_cell(ym, emp.id, d.day, nxt, locked=True, slot=slot)
         self.app.mark_dirty()
+        # п. 4.4: парные смены внутреннего совместительства пересогласуются
+        # автоматически (заблокированные вручную ячейки 'sec' не трогаются)
+        if slot == "main":
+            from app.scheduler import apply_secondary_pairs
+            apply_secondary_pairs(self.data, ym)
         self.refresh()
 
     def _clear_cell(self, emp, d: date, slot: str = "main"):
@@ -347,6 +352,9 @@ class ScheduleTab(ttk.Frame):
             return
         self.data.set_cell(ym, emp.id, d.day, None, slot=slot)
         self.app.mark_dirty()
+        if slot == "main":
+            from app.scheduler import apply_secondary_pairs
+            apply_secondary_pairs(self.data, ym)
         self.refresh()
 
     def _toggle_lock(self, emp, d: date, slot: str = "main"):

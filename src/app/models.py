@@ -93,6 +93,25 @@ class ShiftTemplate:
         """'day' | 'combined' | 'duty' — категория шаблона."""
         return self.purpose
 
+    def shifted_date(self, day: "date") -> "date":
+        """Дата смены с учётом переноса ночной смены на следующий день
+        (ТЗ v0.2, п. 4.3): overnight-шаблоны, начинающиеся после полудня
+        (например ПН 20:00–08:00), относятся к следующему календарному дню."""
+        if not self.overnight:
+            return day
+        start_min = parse_hhmm(self.start)
+        if start_min is not None and start_min >= 12 * 60:
+            return day + timedelta(days=1)
+        return day
+
+    def shortened_hours(self, day: "date", data: "ProjectData") -> float:
+        """Часы шаблона в день ``day`` с предпраздничным сокращаемых смен
+        (ТЗ v0.2, п. 4.2)."""
+        h = float(self.hours)
+        if self.shortenable and is_pre_holiday_date(data, day):
+            h -= template_trim_hours(self)
+        return max(h, 0.0)
+
 
 def default_shift_templates(start_id: int = 1) -> list["ShiftTemplate"]:
     """Предустановленные шаблоны смен (ТЗ v0.2, таблица п. 4.1)."""

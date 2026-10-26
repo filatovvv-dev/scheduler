@@ -307,10 +307,8 @@ def generate_schedule(data: ProjectData, ym: str,
             main_c = grid.get((emp.id, dnum, "main"))
             if not main_c:
                 return False
-            mtpl = None if legacy else data.shift_by_code(main_c)
+            mtpl = data.shift_by_code(main_c)
             if mtpl is not None and mtpl.purpose == SHIFT_SLOT_DUTY:
-                return False
-            if legacy:
                 return False
             stpl = data.shift_by_code(code)
             if stpl is None:
@@ -323,18 +321,6 @@ def generate_schedule(data: ProjectData, ym: str,
             return True
         if code not in emp.allowed_shift_codes(data):
             return False
-        # сотрудники «только дневная работа» работают исключительно в
-        # рабочие дни производственного календаря (не в выходные,
-        # праздники и перенесённые выходные; предпраздничные — разрешены)
-        if not legacy and emp.day_only and not is_night_code(code):
-            cal = data.settings.production_calendar.get(day.year)
-            if day.weekday() >= 5:
-                return False
-            if cal is not None:
-                if day in cal.holidays or day in cal.transferred_days_off:
-                    return False
-            elif day.weekday() >= 5:
-                return False
         night = is_night_code(code)
         if night:
             # суточное дежурство: предыдущий и следующий дни должны быть
@@ -402,9 +388,9 @@ def generate_schedule(data: ProjectData, ym: str,
 
     def add_secondary_pair(emp: Employee, dnum: int) -> None:
         """Поставить парную смену внутреннего совместительства в slot='sec'."""
-        if legacy or not (emp.internal_part_time
-                          and emp.secondary_position_id is not None
-                          and emp.secondary_rate):
+        if not (emp.internal_part_time
+                and emp.secondary_position_id is not None
+                and emp.secondary_rate):
             return
         main_c = grid.get((emp.id, dnum, "main"))
         if not main_c or is_night_code(main_c):
@@ -478,23 +464,15 @@ def generate_schedule(data: ProjectData, ym: str,
             while already < n_day and cand:
                 emp = cand.pop(0)
                 opts = options.get(emp.id, [])
-                if legacy:
-                    order = ["Д", "В", "С"]
-                    if grid.get((emp.id, dnum - 1, "main")) == "Д":
-                        order = ["В", "Д", "С"]
-                    elif emp.rate in (0.5, 0.75) and load_ratio(emp) > 0.7:
-                        order = ["С", "Д", "В"]
-                    order = [c for c in order if c in opts] or opts
-                else:
+                order = sorted(
+                    opts,
+                    key=lambda c: -(data.shift_by_code(c).hours
+                                    if data.shift_by_code(c) else 0))
+                if load_ratio(emp) > 0.7 and emp.rate in (0.5, 0.75):
                     order = sorted(
                         opts,
-                        key=lambda c: -(data.shift_by_code(c).hours
-                                        if data.shift_by_code(c) else 0))
-                    if load_ratio(emp) > 0.7 and emp.rate in (0.5, 0.75):
-                        order = sorted(
-                            opts,
-                            key=lambda c: (data.shift_by_code(c).hours
-                                           if data.shift_by_code(c) else 0))
+                        key=lambda c: (data.shift_by_code(c).hours
+                                       if data.shift_by_code(c) else 0))
                 chosen = next((c for c in order if can_take(emp, dnum, c)), None)
                 if chosen is None:
                     continue
@@ -503,7 +481,7 @@ def generate_schedule(data: ProjectData, ym: str,
                 # --- парная смена внутреннего совместительства (пп. 4.4, 5.3):
                 # назначаем сразу в том же дне, пока часы основной смены
                 # учтены в норме; иначе Pass 3 блокируется «съеденной» нормой
-                if not legacy and chosen_code_is_day(chosen):
+                if chosen_code_is_day(chosen):
                     add_secondary_pair(emp, dnum)
             if already < n_day:
                 note(f"{days[dnum-1].strftime('%d.%m')}: не удалось обеспечить "
@@ -511,39 +489,37 @@ def generate_schedule(data: ProjectData, ym: str,
                      f"назначено {already}.")
 
     # ============ ПРОХОД 3: внутреннее совместительство (пп. 4.4, 5.3) =======
-    if not legacy:
-        for emp in employees:
-            if not (emp.internal_part_time
-                    and emp.secondary_position_id is not None
-                    and emp.secondary_rate):
-                continue
-            sec = emp.combined_code(data)
-            if sec is None:
-                note(f"{emp.name}: внутреннее совместительство на "
-                     f"{emp.secondary_rate:g} ставки — нет подходящего "
-                     "активного шаблона парной смены (С0.5/С0.25).")
-                continue
-            for dnum in range(1, ndays + 1):
-                main_c = grid.get((emp.id, dnum, "main"))
-                if not main_c:
-                    continue      # отпуск/больничный/выходной — совмещения нет
-                if is_night_code(main_c):
-                    continue      # в день дежурства совмещение не ставим
-                if can_take(emp, dnum, sec, slot="sec"):
-                    assign(emp, dnum, sec, slot="sec")
+    for emp in employees:
+        if not (emp.internal_part_time
+                and emp.secondary_position_id is not None
+                and emp.secondary_rate):
+            continue
+        sec = emp.combined_code(data)
+        if sec is None:
+            note(f"{emp.name}: внутреннее совместительство на "
+                 f"{emp.secondary_rate:g} ставки — нет подходящего "
+                 "активного шаблона парной смены (С0.5/С0.25).")
+            continue
+        for dnum in range(1, ndays + 1):
+            main_c = grid.get((emp.id, dnum, "main"))
+            if not main_c:
+                continue      # отпуск/больничный/выходной — совмещения нет
+            if is_night_code(main_c):
+                continue      # в день дежурства совмещение не ставим
+            if can_take(emp, dnum, sec, slot="sec"):
+                assign(emp, dnum, sec, slot="sec")
 
     # ===== предупреждения о длинных последовательностях смен (п. 5.7) ========
-    if not legacy:
-        for emp in employees:
-            run_len = 0
-            for dnum in range(1, ndays + 1):
-                if occupied(emp.id, dnum):
-                    run_len += 1
-                    if run_len == MAX_CONSECUTIVE_WORK_DAYS + 1:
-                        note(f"{emp.name}: более {MAX_CONSECUTIVE_WORK_DAYS} "
-                             "последовательных рабочих дней — проверьте график.")
-                else:
-                    run_len = 0
+    for emp in employees:
+        run_len = 0
+        for dnum in range(1, ndays + 1):
+            if occupied(emp.id, dnum):
+                run_len += 1
+                if run_len == MAX_CONSECUTIVE_WORK_DAYS + 1:
+                    note(f"{emp.name}: более {MAX_CONSECUTIVE_WORK_DAYS} "
+                         "последовательных рабочих дней — проверьте график.")
+            else:
+                run_len = 0
 
     # ================= запись результата ======================================
     for (eid, dnum, slot), code in grid.items():
@@ -566,7 +542,6 @@ def employee_summary(data: ProjectData, ym: str) -> list[dict]:
     year, month = map(int, ym.split("-"))
     days = month_range(year, month)
     ndays = len(days)
-    legacy = _is_legacy_cached(data)
     result = []
     for e in data.employees:
         if not e.active:
@@ -579,17 +554,11 @@ def employee_summary(data: ProjectData, ym: str) -> list[dict]:
                 if not code:
                     continue
                 counts[code] = counts.get(code, 0) + 1
-                if legacy:
-                    hours += LEGACY_SHIFT_HOURS.get(code, 0)
-                else:
-                    hours += e.shift_hours(data, code, days[dnum - 1])
+                hours += e.shift_hours(data, code, days[dnum - 1])
         total_shifts = sum(counts.values())
-        if legacy:
-            norm = LEGACY_MONTHLY_NORM_HOURS.get(e.rate, 160)
-        else:
-            norm = monthly_norm_hours(data, e.total_rate(), ym)
+        norm = monthly_norm_hours(data, e.total_rate(), ym)
         pos_name = e.position_name(data)
-        if (not legacy and e.internal_part_time
+        if (e.internal_part_time
                 and e.secondary_position_id is not None):
             sec_pos = data.position_by_id(e.secondary_position_id)
             if sec_pos:

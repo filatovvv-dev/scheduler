@@ -10,9 +10,8 @@ from datetime import date
 
 from .calendar_norm import combined_start_end, monthly_norm_hours
 from .models import (
-    LEGACY_MONTHLY_NORM_HOURS, LEGACY_SHIFT_HOURS, SHIFT_SLOT_DUTY,
-    Employee, ProjectData, STATUS_OK, month_range, periods_overlap,
-    PROFESSION_SHORT,
+    SHIFT_SLOT_DUTY, Employee, ProjectData, STATUS_OK, month_range,
+    periods_overlap, PROFESSION_SHORT,
 )
 
 
@@ -20,9 +19,8 @@ def validate_employee_basic(emp: Employee,
                             data: ProjectData | None = None) -> list[str]:
     """Проверка базовой карточки сотрудника.
 
-    Если передан ``data`` (проект v0.2), проверяются ссылка на справочник
-    должностей, внутреннее совместительство и согласованность ставки с
-    категорией должности (ТЗ v0.2, пп. 2.1–2.4, 6.2).
+    Проверяются ссылка на справочник должностей, внутреннее совместительство
+    и согласованность ставки с категорией должности (ТЗ v0.2, пп. 2.1–2.4, 6.2).
     """
     errors = []
     if not (emp.name or "").strip():
@@ -100,7 +98,6 @@ def check_assignment(data: ProjectData, ym: str, emp: Employee, day: date,
     Возвращает список предупреждений (пусто — назначение полностью допустимо).
     """
     warns: list[str] = []
-    legacy = emp.is_legacy_mode(data)
     if grid_codes is None:
         grid_codes = _grid_from_data(data, ym, "main")
     dnum = day.day
@@ -115,41 +112,33 @@ def check_assignment(data: ProjectData, ym: str, emp: Employee, day: date,
 
     # 2. Допустимость типа смены по режиму работы
     if slot == "sec":
-        if legacy:
-            warns.append(f"{emp.name}: парные смены внутреннего совместительства "
-                         "доступны только в проектах версии 0.2.")
-        else:
-            main_c = _grid_from_data(data, ym, "main").get((emp.id, dnum))
-            mtpl = data.shift_by_code(main_c) if main_c else None
-            if not main_c:
-                warns.append(f"{emp.name}: парная смена совмещения ставится "
-                             "только в день, когда есть основная дневная смена.")
-            elif mtpl is not None and mtpl.purpose == SHIFT_SLOT_DUTY:
-                warns.append(f"{emp.name}: в день дежурства совмещение "
-                             "не ставится.")
-            tpl = data.shift_by_code(code)
-            if tpl is None or tpl.purpose != SHIFT_SLOT_DAY:
-                warns.append(f"{emp.name}: код «{code}» не является активным "
-                             "дневным шаблоном смен.")
-            elif emp.secondary_rate and abs(tpl.hours -
-                                            emp.secondary_rate * 7.2) > 0.01:
-                warns.append(f"{emp.name}: шаблон «{code}» не соответствует "
-                             f"ставке совмещения {emp.secondary_rate:g} "
-                             "(ожидается С0.5 при 0,5 или С0.25 при 0,25).")
+        main_c = _grid_from_data(data, ym, "main").get((emp.id, dnum))
+        mtpl = data.shift_by_code(main_c) if main_c else None
+        if not main_c:
+            warns.append(f"{emp.name}: парная смена совмещения ставится "
+                         "только в день, когда есть основная дневная смена.")
+        elif mtpl is not None and mtpl.purpose == SHIFT_SLOT_DUTY:
+            warns.append(f"{emp.name}: в день дежурства совмещение "
+                         "не ставится.")
+        tpl = data.shift_by_code(code)
+        if tpl is None or tpl.purpose != SHIFT_SLOT_DAY:
+            warns.append(f"{emp.name}: код «{code}» не является активным "
+                         "дневным шаблоном смен.")
+        elif emp.secondary_rate and abs(tpl.hours -
+                                        emp.secondary_rate * 7.2) > 0.01:
+            warns.append(f"{emp.name}: шаблон «{code}» не соответствует "
+                         f"ставке совмещения {emp.secondary_rate:g} "
+                         "(ожидается С0.5 при 0,5 или С0.25 при 0,25).")
     else:
         if code not in emp.allowed_shift_codes(data):
             reasons = []
-            if not legacy and emp.rate in (0.5, 0.75) \
-                    and code in ("С24", "ПН", "В16"):
+            if emp.rate in (0.5, 0.75) and code in ("С24", "ПН", "В16"):
                 reasons.append(f"при ставке {emp.rate:g} суточные дежурства недопустимы")
-            if legacy and emp.rate in (0.5, 0.75) and code == "Н":
-                reasons.append(f"при ставке {emp.rate:g} суточные дежурства недопустимы")
-            if emp.day_only and code in ("ПН", "В16", "С24", "В", "Н"):
+            if emp.day_only and code in ("ПН", "В16", "С24"):
                 reasons.append("сотрудник работает только в дневное время")
-            if emp.no_duty and code in ("Н", "С24"):
+            if emp.no_duty and code in ("С24",):
                 reasons.append("суточные дежурства исключены для сотрудника")
-            if not legacy and code not in emp.allowed_shift_codes(data) \
-                    and not reasons:
+            if not reasons:
                 reasons.append("смена не подходит к режиму работы/ставке сотрудника")
             warns.append(f"{emp.name}: смена «{code}» недопустима"
                          + (f" ({'; '.join(reasons)})" if reasons else "") + ".")
@@ -165,74 +154,54 @@ def check_assignment(data: ProjectData, ym: str, emp: Employee, day: date,
     def is_night(c: str | None) -> bool:
         if not c:
             return False
-        if legacy:
-            return c == "Н"
         t = data.shift_by_code(c)
         return bool(t and t.covers_night)
 
     if slot == "main":
         nxt = grid_codes.get((emp.id, dnum + 1))
         prev = grid_codes.get((emp.id, dnum - 1))
-        night_now = (is_night(code) if not legacy else code == "Н")
+        night_now = is_night(code)
         if night_now:
             if nxt:
                 warns.append(f"{emp.name}: после суточного дежурства нельзя работать "
                              "на следующий день.")
-            if prev and (prev == "Н" if legacy else is_night(prev)):
+            if prev and is_night(prev):
                 warns.append(f"{emp.name}: два суточных дежурства подряд недопустимы.")
         elif is_night(prev) or is_night(nxt):
             warns.append(f"{emp.name}: обычную смену нельзя ставить сразу "
                          "после ночного дежурства или накануне него.")
 
     # 5. Нагрузка по ставке (часы за месяц)
-    if legacy:
-        hours = sum(LEGACY_SHIFT_HOURS.get(c, 0)
-                    for (eid, _dn), c in grid_codes.items() if eid == emp.id)
-        hours = (hours - _old_hours(data, ym, emp.id, dnum)
-                 + LEGACY_SHIFT_HOURS.get(code, 0))
-        norm = (LEGACY_MONTHLY_NORM_HOURS.get(emp.rate, 160)
-                * data.settings.overwork_factor)
-        if hours > norm:
-            warns.append(f"{emp.name}: превышение допустимой месячной нагрузки "
-                         f"({hours} ч при норме ~"
-                         f"{LEGACY_MONTHLY_NORM_HOURS.get(emp.rate, 160)} ч "
-                         f"на ставке {emp.rate:g}).")
-    else:
-        all_main = _grid_from_data(data, ym, "main")
-        all_sec = _grid_from_data(data, ym, "sec")
-        hours = 0.0
-        for (eid, dn), c in all_main.items():
-            if eid == emp.id:
-                hours += emp.shift_hours(data, c, _day_of(ym, dn))
-        for (eid, dn), c in all_sec.items():
-            if eid == emp.id:
-                hours += emp.shift_hours(data, c, _day_of(ym, dn))
-        old_main, _ = data.get_cell(ym, emp.id, dnum, slot="main")
-        old_sec, _ = data.get_cell(ym, emp.id, dnum, slot="sec")
-        cur_h = emp.shift_hours(data, code, day)
-        if slot == "main" and old_main:
-            hours -= emp.shift_hours(data, old_main, day)
-        if slot == "sec" and old_sec:
-            hours -= emp.shift_hours(data, old_sec, day)
-        hours += cur_h
-        norm = monthly_norm_hours(data, emp.total_rate(), ym)
-        limit = norm * data.settings.overwork_factor
-        if hours > limit:
-            warns.append(f"{emp.name}: превышение допустимой месячной нагрузки "
-                         f"({round(hours, 1)} ч при норме {norm} ч "
-                         f"на суммарной ставке {emp.total_rate():g}; "
-                         "учтено предпраздничное сокращение).")
+    all_main = _grid_from_data(data, ym, "main")
+    all_sec = _grid_from_data(data, ym, "sec")
+    hours = 0.0
+    for (eid, dn), c in all_main.items():
+        if eid == emp.id:
+            hours += emp.shift_hours(data, c, _day_of(ym, dn))
+    for (eid, dn), c in all_sec.items():
+        if eid == emp.id:
+            hours += emp.shift_hours(data, c, _day_of(ym, dn))
+    old_main, _ = data.get_cell(ym, emp.id, dnum, slot="main")
+    old_sec, _ = data.get_cell(ym, emp.id, dnum, slot="sec")
+    cur_h = emp.shift_hours(data, code, day)
+    if slot == "main" and old_main:
+        hours -= emp.shift_hours(data, old_main, day)
+    if slot == "sec" and old_sec:
+        hours -= emp.shift_hours(data, old_sec, day)
+    hours += cur_h
+    norm = monthly_norm_hours(data, emp.total_rate(), ym)
+    limit = norm * data.settings.overwork_factor
+    if hours > limit:
+        warns.append(f"{emp.name}: превышение допустимой месячной нагрузки "
+                     f"({round(hours, 1)} ч при норме {norm} ч "
+                     f"на суммарной ставке {emp.total_rate():g}; "
+                     "учтено предпраздничное сокращение).")
     return warns
 
 
 def _day_of(ym: str, dnum: int) -> date:
     year, month = map(int, ym.split("-"))
     return date(year, month, min(max(dnum, 1), 31))
-
-
-def _old_hours(data: ProjectData, ym: str, emp_id: int, dnum: int) -> int:
-    old, _locked = data.get_cell(ym, emp_id, dnum)
-    return LEGACY_SHIFT_HOURS.get(old, 0) if old else 0
 
 
 def _grid_from_data(data: ProjectData, ym: str,
@@ -270,12 +239,6 @@ def coverage_report(data: ProjectData, ym: str,
     def covers(code: str, kind: str) -> bool:
         if not code:
             return False
-        if data.schema_version < 2 or any(
-                e.is_legacy_mode(data) for e in emp_by_id.values()):
-            # legacy-коды
-            if kind == "day":
-                return code in ("Д", "С", "В", "Н")
-            return code == "Н"
         tpl = data.shift_by_code(code)
         if tpl is None:
             return False

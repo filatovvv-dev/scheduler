@@ -27,29 +27,36 @@ from app.validation import check_assignment, validate_period  # noqa: E402
 
 
 def make_project() -> ProjectData:
+    """Проект в схеме v2: справочники + штат с разными ограничениями."""
     data = ProjectData()
     data.settings.department_name = "Терапевтическое отделение"
+    data.ensure_positions_catalog()
+    data.ensure_shift_templates()
+    data.ensure_production_calendar()
 
-    def emp(name, prof, rate=1.0, day_only=False, no_duty=False, narc=True):
-        e = Employee(id=data.new_id(), name=name, profession=prof,
-                     position="тест", rate=rate, day_only=day_only,
-                     no_duty=no_duty, narcotics_access=narc)
+    def emp(name, pos_name, rate=1.0, **kw):
+        pos = data.find_position_by_name(pos_name)
+        assert pos is not None, pos_name
+        e = Employee(id=data.new_id(), name=name, profession=pos.profession,
+                     position_id=pos.id, rate=rate, **kw)
         data.employees.append(e)
         return e
 
-    # Врачи: 5 «полных» (закрывают ночное дежурство ротацией) + 3 с ограничениями
+    # Врачи-нейрохирурги: 5 «полных» (ночное покрытие ротацией) + ограничения
     for n in ("Иванов И.И.", "Смирнов С.С.", "Орлов О.О.",
               "Зайцев З.З.", "Волков В.В."):
-        emp(n, "врач")
-    emp("Петрова П.П.", "врач", day_only=True)
-    emp("Сидоров С.С.", "врач", no_duty=True)
-    emp("Кузнецова К.К.", "врач", rate=0.5, narc=False)
-    # Медсёстры: 9 «полных» (ночное покрытие + дневное)
-    for n in ("А", "Б", "В", "Г", "Д", "Е", "Ж", "З", "И"):
-        emp(f"Медсестра {n}", "медсестра/медбрат")
-    # Санитары: 3 (дневное покрытие при night=0; санитар не допускается к Н)
+        emp(n, "врач-нейрохирург")
+    emp("Петрова П.П.", "врач-офтальмолог (внеш. совместительство)",
+        day_only=True)
+    emp("Сидоров С.С.", "заведующий отделением", no_duty=True)
+    emp("Кузнецова К.К.", "врач-психиатр (внеш. совместительство)",
+        rate=0.5, narcotics_access=False)
+    # Медсёстры палатные: 7 (ночное покрытие + дневное)
+    for n in ("А", "Б", "В", "Г", "Д", "Е", "Ж"):
+        emp(f"Медсестра {n}", "медсестра палатная")
+    # Санитарки палатные: 3 (дневное покрытие при night=0; ставка 0.75)
     for n in ("Санитаров С.С.", "Фёдоров Ф.Ф.", "Григорьев Г.Г."):
-        emp(n, "санитар", rate=0.75)
+        emp(n, "санитарка палатная", rate=0.75)
     return data
 
 
@@ -88,13 +95,41 @@ class TestModels(unittest.TestCase):
         self.assertEqual(loaded.employees[0].fired_from, date(2026, 11, 20))
 
     def test_allowed_shifts_by_mode(self):
-        e = Employee(id=1, name="X", profession="врач", rate=0.5)
-        self.assertNotIn("Н", e.allowed_shift_codes())
+        data = make_project()
+        # ставка 0.5: доступны только короткие дневные шаблоны, дежурств нет
+        e = Employee(id=1, name="X", profession="врач", rate=0.5,
+                     position_id=data.find_position_by_name(
+                         "врач-нейрохирург").id)
+        codes = e.allowed_shift_codes(data)
+        self.assertNotIn("С24", codes)
+        self.assertIn("Д0.5", codes)
         e.day_only = True
-        self.assertEqual(e.allowed_shift_codes(), ("Д", "С"))
-        e2 = Employee(id=2, name="Y", profession="врач", rate=1.0, no_duty=True)
-        self.assertNotIn("Н", e2.allowed_shift_codes())
-        self.assertIn("В", e2.allowed_shift_codes())
+        self.assertEqual(set(codes), {"Д0.5"})
+        # no_duty — дежурства запрещены, но длинные дневные доступны
+        e2 = Employee(id=2, name="Y", profession="врач", rate=1.0, no_duty=True,
+                      position_id=data.find_position_by_name(
+                          "заведующий отделением").id)
+        c2 = e2.allowed_shift_codes(data)
+        self.assertNotIn("С24", c2)
+        self.assertNotIn("ПН", c2)
+        self.assertIn("Д1", c2)
+
+    def test_day_only_excludes_night_duties(self):
+        """day_only снимает только шаблоны с ночным покрытием (ПН, С24);
+        дневные дежурства ПД/В16 остаются доступными."""
+        data = make_project()
+        pos = data.find_position_by_name("врач-нейрохирург")
+        e = Employee(id=3, name="DD", profession=pos.profession,
+                     position_id=pos.id, rate=1.0)
+        base = set(e.duty_codes(data))
+        self.assertIn("С24", base)
+        self.assertIn("ПН", base)
+        e.day_only = True
+        dc = set(e.duty_codes(data))
+        self.assertNotIn("С24", dc)
+        self.assertNotIn("ПН", dc)
+        self.assertIn("ПД", dc)
+        self.assertIn("В16", dc)
 
     def test_status_on(self):
         e = Employee(id=1, name="X", profession="врач",
@@ -123,13 +158,16 @@ class TestValidation(unittest.TestCase):
         data = make_project()
         ym = "2026-11"
         doc_day_only = next(e for e in data.employees if e.day_only)
+        # «Н» — старый код v1: неизвестен в справочнике шаблонов + предупреждение
+        # про только дневное время
         warns = check_assignment(data, ym, doc_day_only, date(2026, 11, 3), "Н")
-        self.assertTrue(any("только" in w or "дневн" in w for w in warns))
+        self.assertTrue(any("только" in w or "дневн" in w or "неизвестн" in w.lower()
+                            for w in warns))
         vac_emp = data.employees[0]
         vac_emp.periods.append(Period(id=100, kind="vacation",
                                       start=date(2026, 11, 3),
                                       end=date(2026, 11, 5)))
-        warns = check_assignment(data, ym, vac_emp, date(2026, 11, 4), "Д")
+        warns = check_assignment(data, ym, vac_emp, date(2026, 11, 4), "Д1")
         self.assertTrue(any("Отпуск" in w for w in warns))
 
 
@@ -164,9 +202,12 @@ class TestScheduler(unittest.TestCase):
                 if not code:
                     continue
                 c = counts[e.profession]
-                if code in ("Д", "В", "С"):
+                tpl = self.data.shift_by_code(code)
+                if tpl is None:
+                    continue
+                if tpl.purpose in ("day", "duty"):
                     c["day"] += 1
-                elif code == "Н":
+                if tpl.covers_night:
                     c["day"] += 1
                     c["night"] += 1
             for p in demand:
@@ -189,17 +230,20 @@ class TestScheduler(unittest.TestCase):
         for e in self.data.employees:
             for (eid, dnum, _slot), code in grid.items():
                 if eid == e.id:
-                    if e.day_only:
-                        self.assertIn(code, ("Д", "С"))
-                    if e.no_duty:
-                        self.assertNotEqual(code, "Н")
+                    tpl = self.data.shift_by_code(code)
+                    self.assertIsNotNone(tpl, f"неизвестный код {code}")
+                    if e.day_only or e.no_duty:
+                        self.assertFalse(tpl.covers_night and
+                                         float(tpl.hours) >= 24 - 1e-9)
                     if e.rate in (0.5, 0.75):
-                        self.assertNotEqual(code, "Н")
+                        self.assertNotEqual(code, "С24")
 
     def test_no_double_shift_and_rest_after_duty(self):
         grid = self._grid()
+        duty_codes = {c.code for c in self.data.settings.shift_templates
+                      if c.covers_night}
         for (eid, dnum, _slot), code in grid.items():
-            if code == "Н":
+            if code in duty_codes:
                 self.assertNotIn((eid, dnum + 1, "main"), grid,
                                  "нельзя работать после суточного дежурства")
                 self.assertNotIn((eid, dnum - 1, "main"), grid,
@@ -207,21 +251,24 @@ class TestScheduler(unittest.TestCase):
 
     def test_locked_cells_not_overwritten(self):
         e = self.data.employees[1]     # врач «только дневная»
-        self.data.set_cell(self.ym, e.id, 10, "Д", locked=True)
+        self.data.set_cell(self.ym, e.id, 10, "Д1", locked=True)
         generate_schedule(self.data, self.ym, respect_locked=True)
         code, locked = self.data.get_cell(self.ym, e.id, 10)
-        self.assertEqual(code, "Д")
+        self.assertEqual(code, "Д1")
         self.assertTrue(locked)
 
     def test_workload_respects_rate(self):
-        from app.models import LEGACY_MONTHLY_NORM_HOURS, LEGACY_SHIFT_HOURS
+        from app.calendar_norm import monthly_norm_hours
         grid = self._grid()
         half = [e for e in self.data.employees if e.rate == 0.5]
+        self.assertTrue(half, "в тестовом штате есть сотрудник на 0.5")
         for e in half:
-            hours = sum(LEGACY_SHIFT_HOURS.get(grid.get((e.id, d), ""), 0)
-                        for d in range(1, 31))
+            hours = sum(e.shift_hours(self.data, grid[(e.id, d, s)],
+                                      date(2026, 11, d))
+                        for (eid, d, s) in grid if eid == e.id)
             self.assertLessEqual(hours,
-                                 LEGACY_MONTHLY_NORM_HOURS[0.5] * 1.15 + 1e-9)
+                                 monthly_norm_hours(self.data, e.total_rate(),
+                                                    self.ym) * 1.15 + 1e-6)
 
     def test_midmonth_firing(self):
         e = self.data.employees[0]
@@ -240,8 +287,12 @@ class TestScheduler(unittest.TestCase):
     def test_short_staff_reports_problem(self):
         """Граничный случай: один врач на всю потребность — программа честно предупредит."""
         data = ProjectData()
+        data.ensure_positions_catalog()
+        data.ensure_shift_templates()
+        data.ensure_production_calendar()
+        pos = data.find_position_by_name("врач-нейрохирург")
         e = Employee(id=data.new_id(), name="Единственный врач",
-                     profession="врач", rate=1.0)
+                     profession=pos.profession, position_id=pos.id, rate=1.0)
         data.employees.append(e)
         warnings = generate_schedule(data, "2026-11")
         self.assertTrue(any("не удалось обеспечить" in w for w in warnings))

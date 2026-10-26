@@ -211,10 +211,6 @@ class ScheduleTab(ttk.Frame):
             msg += f"  Дней с неполным покрытием потребности: {n_uncovered}."
         self.lbl_status.config(text=msg or " ")
 
-    def _is_legacy_project(self) -> bool:
-        """True, если ни у одного сотрудника нет ссылки на справочник."""
-        return all(e.position_id is None for e in self.data.employees)
-
     # ------------------------------------------------------------------ тултип
     _tipwin = None
 
@@ -240,7 +236,6 @@ class ScheduleTab(ttk.Frame):
     def _count_uncovered(self, ym, days) -> int:
         demand = self.data.settings.demand
         bad = 0
-        legacy = self._is_legacy_project()
         for d in days:
             counts = {p: {"day": 0, "night": 0} for p in demand}
             for e in self.data.employees:
@@ -249,24 +244,13 @@ class ScheduleTab(ttk.Frame):
                 c = counts[e.profession]
                 code, _ = self.data.get_cell(ym, e.id, d.day, slot="main")
                 if code:
-                    if legacy:
-                        if code in ("Д", "В", "С"):
+                    tpl = self.data.shift_by_code(code)
+                    if tpl is not None:
+                        if tpl.purpose in (SHIFT_SLOT_DAY, SHIFT_SLOT_DUTY):
                             c["day"] += 1
-                        elif code == "Н":
-                            c["day"] += 1
+                        if tpl.covers_night:
                             c["night"] += 1
-                    else:
-                        tpl = self.data.shift_by_code(code)
-                        if tpl is not None:
-                            if tpl.purpose in (SHIFT_SLOT_DAY, SHIFT_SLOT_DUTY):
-                                c["day"] += 1
-                            if tpl.covers_night:
-                                c["night"] += 1
-                sec, _ = self.data.get_cell(ym, e.id, d.day, slot="sec")
-                if sec and not legacy:
-                    tpl = self.data.shift_by_code(sec)
-                    if tpl is not None and tpl.purpose == SHIFT_SLOT_DAY:
-                        pass  # совмещение не увеличивает штатное покрытие
+                # совмещение (slot="sec") не увеличивает штатное покрытие
             if any(counts[p]["day"] < int(demand[p].get("day", 0)) or
                    counts[p]["night"] < int(demand[p].get("night", 0))
                    for p in demand):
@@ -276,8 +260,6 @@ class ScheduleTab(ttk.Frame):
     # ------------------------------------------------------------------ действия
     def _allowed_codes(self, emp, slot: str) -> list[str]:
         """Циклируемые коды для ячейки (emp, slot)."""
-        if self._is_legacy_project():
-            return list(emp.allowed_shift_codes(self.data))
         return [t.code for t in self.data.templates_for_slot(slot, emp)]
 
     def _cancel_pending(self, wid: str) -> None:

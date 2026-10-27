@@ -183,8 +183,15 @@ def export_xlsx(data: ProjectData, ym: str, path: str) -> None:
                       s.get("norm_hours", "") if first_row_of_emp else "")
         nrm.border = border
 
-    # Легенда и примечания
+    # Сводка месяца: «часы / норма» по производственному календарю (п. 3.4)
+    total_hours = sum(s["hours"] for s in summary.values())
     lr = r + 1 + len(rows) + 1
+    try:
+        from .calendar_norm import norm_summary_label
+        ws.cell(lr - 1, 1,
+                f"Всего часов: {total_hours:g} ч; " + norm_summary_label(data, ym))
+    except Exception:
+        pass
     ws.cell(lr, 1, "Обозначения:").font = Font(bold=True)
     ws.cell(lr + 1, 1, _legend_text(data))
     ws.cell(lr + 4, 1, APP_COPYRIGHT)

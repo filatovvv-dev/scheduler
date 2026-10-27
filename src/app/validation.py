@@ -118,6 +118,13 @@ def check_assignment(data: ProjectData, ym: str, emp: Employee, day: date,
                      f"«{STATUS_NAMES.get(status, status)}».")
         return warns
 
+    # 1.5 Неизвестный код смены (например, остался из схемы v1) — отдельное
+    # понятное предупреждение; дальнейшие проверки режима над ним бессмысленны.
+    if data.shift_by_code(code) is None:
+        warns.append(f"{emp.name}: код смены «{code}» отсутствует в справочнике "
+                     "шаблонов (неизвестный код).")
+        return warns
+
     # 2. Допустимость типа смены по режиму работы
     if slot == "sec":
         main_c = _grid_from_data(data, ym, "main").get((emp.id, dnum))

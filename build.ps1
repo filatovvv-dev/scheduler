@@ -12,8 +12,12 @@ python -m pip install pyinstaller
 Write-Host "Сборка exe (onefile, без консоли)..."
 python -m PyInstaller --noconfirm --clean --onefile --noconsole `
     --name ScheduleBuilder `
+    --paths src `
     --hidden-import openpyxl `
     --hidden-import reportlab `
+    --hidden-import tkcalendar `
+    --hidden-import babel `
+    --hidden-import app.calendar_norm `
     src/main.py
 
 Write-Host ""

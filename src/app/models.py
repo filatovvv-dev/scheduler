@@ -311,26 +311,32 @@ def default_production_calendar() -> dict[int, YearCalendar]:
         pre_holiday_dates=[
             date(2026, 4, 30), date(2026, 5, 8), date(2026, 6, 11),
             date(2026, 11, 3)],
-        transferred_days_off=[date(2026, 1, 9), date(2026, 3, 9),
-                              date(2026, 5, 11), date(2026, 12, 31)],
+        # все перенесённые выходные уже включены в holidays — отдельный
+        # список очищен (dead entries убраны)
+        transferred_days_off=[],
     )
     c2027 = YearCalendar(
         year=2027,
-        # нерабочие праздничные (с учётом переносов)
+        # выходные с учётом переносов по списку заказчика:
+        # 01-10.01, 21-23.02, 06-08.03, 01-03.05, 08-10.05,
+        # 12-14.06, 04-07.11, 31.12
         holidays=[date(2027, 1, d) for d in range(1, 11)] + [
-            date(2027, 2, d) for d in range(21, 24)],   # 21–23.02 (перенос)
-        pre_holiday_dates=[
-            date(2027, 2, 20),                          # раб. суббота, -1 ч
-            date(2027, 4, 30), date(2027, 5, 8), date(2027, 6, 11),
-            date(2027, 11, 3)],
-        transferred_working_days=[date(2027, 2, 20)],   # суббота работает
-        transferred_days_off=[
-            date(2027, 2, 22),                            # понедельник отдыхает
-            date(2027, 3, 9),                             # понедельник (перенос 08.03)
-            date(2027, 5, 11),                            # вторник (перенос 09.05)
-            date(2027, 11, 5), date(2027, 11, 6),         # сб/вс (перенос 02.01)
-            date(2027, 12, 31),                           # вс (перенос 03.01)
+            d for d in (
+                *[date(2027, 2, x) for x in range(21, 24)],      # 21–23.02
+                *[date(2027, 3, x) for x in range(6, 9)],        # 06–08.03
+                *[date(2027, 5, x) for x in (1, 2, 3)],          # 01–03.05
+                *[date(2027, 5, x) for x in (8, 9, 10)],         # 08–10.05
+                *[date(2027, 6, x) for x in (12, 13, 14)],       # 12–14.06
+                *[date(2027, 11, x) for x in (4, 5, 6, 7)],      # 04–07.11
+                date(2027, 12, 31),                              # 31.12
+            )
         ],
+        pre_holiday_dates=[
+            date(2027, 2, 20),                            # раб. суббота, -1 ч
+            date(2027, 4, 30), date(2027, 6, 11),
+            date(2027, 11, 3)],
+        transferred_working_days=[date(2027, 2, 20)],     # суббота работает
+        transferred_days_off=[],                          # всё уже в holidays
     )
     return {2026: c2026, 2027: c2027}
 
@@ -577,7 +583,10 @@ class Employee:
             return ()
         if not self.narcotics_access:
             return ()
-        r = float(self.rate or 0)
+        # ТЗ: ставки 0,5 и 0,75 работают только в дневные смены —
+        # дежурства (в т.ч. ПД/ПН) им не назначаются
+        if float(self.rate or 0) < 1.0 - 1e-9:
+            return ()
         codes = []
         for t in data.active_shift_templates():
             if t.purpose != SHIFT_SLOT_DUTY:
@@ -585,10 +594,6 @@ class Employee:
             if self.day_only and t.covers_night:
                 continue
             if self.no_duty and t.hours >= 24 - 1e-9:
-                continue
-            # суточные дежурства (>=24 ч) — только при полной ставке (ТЗ v0.2,
-            # п. 4.1; тест 8.6): совместитель/неполная ставка сутки не берёт
-            if t.hours >= 24 - 1e-9 and r < 1.0:
                 continue
             codes.append(t.code)
         return tuple(codes)

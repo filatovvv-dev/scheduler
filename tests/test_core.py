@@ -42,17 +42,18 @@ def make_project() -> ProjectData:
         data.employees.append(e)
         return e
 
-    # Врачи-нейрохирурги: 5 «полных» (ночное покрытие ротацией) + ограничения
+    # Врачи-нейрохирурги: 8 «полных» (ночное+дневное покрытие, п. 5.2) + ограничения
     for n in ("Иванов И.И.", "Смирнов С.С.", "Орлов О.О.",
-              "Зайцев З.З.", "Волков В.В."):
+              "Зайцев З.З.", "Волков В.В.",
+              "Морозов М.М.", "Новиков Н.Н.", "Попов П.П."):
         emp(n, "врач-нейрохирург")
     emp("Петрова П.П.", "врач-офтальмолог (внеш. совместительство)",
         day_only=True)
     emp("Сидоров С.С.", "заведующий отделением", no_duty=True)
     emp("Кузнецова К.К.", "врач-психиатр (внеш. совместительство)",
         rate=0.5, narcotics_access=False)
-    # Медсёстры палатные: 7 (ночное покрытие + дневное)
-    for n in ("А", "Б", "В", "Г", "Д", "Е", "Ж"):
+    # Медсёстры палатные: 9 (ночное покрытие + дневное)
+    for n in ("А", "Б", "В", "Г", "Д", "Е", "Ж", "З", "И"):
         emp(f"Медсестра {n}", "медсестра палатная")
     # Санитарки палатные: 3 (дневное покрытие при night=0; ставка 0.75)
     for n in ("Санитаров С.С.", "Фёдоров Ф.Ф.", "Григорьев Г.Г."):
@@ -236,7 +237,13 @@ class TestScheduler(unittest.TestCase):
                         self.assertFalse(tpl.covers_night and
                                          float(tpl.hours) >= 24 - 1e-9)
                     if e.rate in (0.5, 0.75):
-                        self.assertNotEqual(code, "С24")
+                        # ТЗ: неполная ставка — только дневные смены,
+                        # никаких дежурств (включая ПН/ПД/В16)
+                        duty = {c.code for c in
+                                self.data.settings.shift_templates
+                                if c.purpose == "duty"}
+                        self.assertNotIn(code, duty,
+                                         f"дежурство {code} при ставке {e.rate}")
 
     def test_no_double_shift_and_rest_after_duty(self):
         grid = self._grid()
@@ -352,12 +359,14 @@ def make_project_v2() -> ProjectData:
         data.employees.append(e)
         return e
 
-    # врачи-нейрохирурги с правом дежурств (в т.ч. допуск к Н/С24)
+    # врачи-нейрохирурги с правом дежурств (в т.ч. допуск к Н/С24): 8 —
+    # покрытие ночного+дневного спроса без переработок (п. 5.2)
     for n in ("Иванов И.И.", "Смирнов С.С.", "Орлов О.О.",
-              "Зайцев З.З.", "Волков В.В."):
+              "Зайцев З.З.", "Волков В.В.",
+              "Морозов М.М.", "Новиков Н.Н.", "Попов П.П."):
         emp(n, "врач-нейрохирург")
-    # палатные медсёстры (can_do_shifts=true)
-    for n in "АБВГДЕЖ":
+    # палатные медсёстры (can_do_shifts=true): 9
+    for n in "АБВГДЕЖЗИ":
         emp(f"Медсестра {n}", "медсестра палатная")
     # процедурные медсёстры (can_do_shifts=false) — под внутреннее совмещение
     emp("Процедурная П.П.", "медсестра процедурной", day_only=True)
@@ -435,8 +444,10 @@ class TestNormAndCalendar(unittest.TestCase):
         self.data = make_project_v2()
 
     def test_norm_november_2026(self):
+        # ноябрь 2026 с учётом переносов и праздника 04.11:
+        # 20 рабочих дней, 1 предпраздничный (03.11) → 20*7.2-1 = 143.0
         self.assertAlmostEqual(monthly_norm_hours(self.data, 1.0, "2026-11"),
-                               151.2, places=2)
+                               143.0, places=2)
 
     def test_norm_april_2026(self):
         self.assertAlmostEqual(monthly_norm_hours(self.data, 1.0, "2026-04"),
@@ -445,15 +456,17 @@ class TestNormAndCalendar(unittest.TestCase):
                                78.7, places=2)
 
     def test_norm_february_2027(self):
-        # 20.02.2027 — рабочая суббота, 22.02.2027 — перенесённый выходной
+        # февраль 2027: 20.02 — рабочая суббота (предпраздничная),
+        # 21–23.02 — выходные → 19 раб. дней, 1 предпраздничный
+        # → 19*7.2-1 = 135.8
         self.assertAlmostEqual(monthly_norm_hours(self.data, 1.0, "2027-02"),
-                               150.2, places=2)
+                               135.8, places=2)
 
     def test_norm_with_internal_part_time(self):
         # норма считается от суммарной ставки (п. 3.3)
         self.assertAlmostEqual(
             monthly_norm_hours(self.data, 1.0 + 0.5, "2026-11"),
-            round(1.5 * 21 * 7.2, 2), places=2)
+            round(1.5 * 143.0, 2), places=2)
 
 
 class TestPreHolidayShortening(unittest.TestCase):
@@ -505,10 +518,12 @@ class TestInternalPartTimeGeneration(unittest.TestCase):
         data = make_project_v2()
         ms_proc = data.find_position_by_name("медсестра процедурной")
         ms_palat = data.find_position_by_name("медсестра палатная")
+        # основной делаем должность БЕЗ права дежурств — тогда по п. 4.3
+        # строки графика делятся на «(осн.)» / «(совм.)»
         e = Employee(id=data.new_id(), name="Совместитель К.К.",
-                     profession="медсестра/медбрат", position_id=ms_palat.id,
+                     profession="медсестра/медбрат", position_id=ms_proc.id,
                      rate=1.0, internal_part_time=True,
-                     secondary_position_id=ms_proc.id, secondary_rate=0.5)
+                     secondary_position_id=ms_palat.id, secondary_rate=0.5)
         data.employees.append(e)
         warnings = generate_schedule(data, self.YM)
         self.assertEqual([w for w in warnings if "не удалось" in w], [])
@@ -522,7 +537,8 @@ class TestInternalPartTimeGeneration(unittest.TestCase):
         self.assertEqual(main_days, sec_days,
                          "парные смены совмещения должны повторять основную")
         # отпуск снимает обе смены
-        e.periods.append(Period(kind="отпуск", start=date(2026, 11, 10),
+        e.periods.append(Period(id=data.new_id(), kind="vacation",
+                                start=date(2026, 11, 10),
                                 end=date(2026, 11, 16)))
         generate_schedule(data, self.YM)
         grid = self._grid(data)
@@ -546,7 +562,7 @@ class TestInternalPartTimeGeneration(unittest.TestCase):
         self.assertIn("Д1", codes)
         self.assertIn("С24", codes)
         self.assertAlmostEqual(norm_for_employee(data, e, self.YM),
-                               round(1.5 * 21 * 7.2, 2), places=2)
+                               round(1.5 * 143.0, 2), places=2)
 
     def test_ward_nurse_without_part_time_no_s24_from_generation(self):
         """8.6: палатная м/с без внутр. совм. — С24 не появляется при ставке < 1."""
@@ -587,10 +603,11 @@ class TestExportV2(unittest.TestCase):
         data = make_project_v2()
         ms_proc = data.find_position_by_name("медсестра процедурной")
         ms_palat = data.find_position_by_name("медсестра палатная")
+        # основной — должность без права дежурств → две строки (осн.)/(совм.)
         e = Employee(id=data.new_id(), name="Совместитель Т.Т.",
-                     profession="медсестра/медбрат", position_id=ms_palat.id,
+                     profession="медсестра/медбрат", position_id=ms_proc.id,
                      rate=1.0, internal_part_time=True,
-                     secondary_position_id=ms_proc.id, secondary_rate=0.5)
+                     secondary_position_id=ms_palat.id, secondary_rate=0.5)
         data.employees.append(e)
         ym = "2026-11"
         generate_schedule(data, ym)

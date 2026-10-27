@@ -75,6 +75,7 @@ def ask_date(parent, title, prompt, initial=""):
     except Exception:
         widget = ttk.Entry(frm, textvariable=var, width=16)
     widget.pack(fill="x", pady=6)
+    center_window(dlg, parent)
     try:
         widget.focus_set()
     except Exception:

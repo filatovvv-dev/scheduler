@@ -37,6 +37,12 @@ class MainWindow(tk.Tk):
                 self.data = ProjectData()
         self._dirty = False
 
+        # отчёт о миграции v1→v2 (если файл данных был в старой схеме)
+        if getattr(self.storage, "migration_notes", None):
+            messagebox.showinfo(
+                "Обновление данных",
+                "\n\n".join(self.storage.migration_notes), parent=self)
+
         self._build_menu()
         nb = ttk.Notebook(self)
         nb.pack(fill="both", expand=True, padx=6, pady=6)

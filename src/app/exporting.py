@@ -185,16 +185,22 @@ def export_xlsx(data: ProjectData, ym: str, path: str) -> None:
 
     # Сводка месяца: «часы / норма» по производственному календарю (п. 3.4)
     total_hours = sum(s["hours"] for s in summary.values())
+    # lr — первая ПУСТАЯ строка после таблицы; lr-1 — тоже пустая (после
+    # последней строки таблицы). Обе безопасны для записи сводки.
     lr = r + 1 + len(rows) + 1
     try:
-        from .calendar_norm import norm_summary_label
+        from .calendar_norm import norm_summary_label, monthly_norm_hours
         ws.cell(lr - 1, 1,
-                f"Всего часов: {total_hours:g} ч; " + norm_summary_label(data, ym))
+                f"Часы / норма (1,0 ставка): {total_hours:g} / "
+                f"{monthly_norm_hours(data, 1.0, ym):g} ч")
+        ws.cell(lr, 1,
+                f"Всего часов: {total_hours:g} ч; "
+                + norm_summary_label(data, ym))
     except Exception:
         pass
-    ws.cell(lr, 1, "Обозначения:").font = Font(bold=True)
-    ws.cell(lr + 1, 1, _legend_text(data))
-    ws.cell(lr + 4, 1, APP_COPYRIGHT)
+    ws.cell(lr + 1, 1, "Обозначения:").font = Font(bold=True)
+    ws.cell(lr + 2, 1, _legend_text(data))
+    ws.cell(lr + 5, 1, APP_COPYRIGHT)
 
     # Ширины колонок
     ws.column_dimensions["A"].width = 28
@@ -321,7 +327,11 @@ def export_pdf(data: ProjectData, ym: str, path: str) -> None:
     table.setStyle(TableStyle(style_cmds))
     story.append(table)
     story.append(Spacer(1, 8))
-
+    total_hours = sum(s["hours"] for s in summary.values())
+    story.append(Paragraph(
+        f"Часы / норма (1,0 ставка): {total_hours:g} / "
+        f"{monthly_norm_hours(data, 1.0, ym):g} ч", st_small))
+    story.append(Spacer(1, 4))
     story.append(Paragraph(_legend_text(data), st_small))
     story.append(Spacer(1, 4))
     story.append(Paragraph(APP_COPYRIGHT, st_small))

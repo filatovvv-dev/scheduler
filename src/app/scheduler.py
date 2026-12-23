@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
-from .calendar_norm import total_norm_for_employee, working_days_of_month
+from .calendar_norm import (
+    load_limit_hours, total_norm_for_employee, working_days_of_month,
+)
 from .models import (
     DUTY_REQUIRES_NARCOTICS, SHIFT_SLOT_COMBINED, SHIFT_SLOT_DAY,
     SHIFT_SLOT_DUTY, Employee, ProjectData, STATUS_NAMES,
@@ -86,8 +88,7 @@ def apply_secondary_pairs(data: ProjectData, ym: str,
         split_rows = (emp.internal_part_time
                       and emp.secondary_position_id is not None
                       and emp.secondary_rate)
-        norm_max = (total_norm_for_employee(data, emp, ym)
-                    * data.settings.overwork_factor)
+        norm_max = load_limit_hours(data, emp, ym)
         # часы за месяц — один раз (O(дни))
         hours_used = 0.0
         for dn in range(1, ndays + 1):
@@ -146,7 +147,7 @@ def apply_secondary_pairs(data: ProjectData, ym: str,
                         > norm_max + 1e-9:
                     warnings.append(
                         f"{emp.name}: {day:%d.%m} — совмещение "
-                        f"{emp.secondary_rate:g} не поместилось в норму.")
+                        f"{emp.secondary_rate:g} не поместилось в лимит нагрузки.")
                     continue
                 data.set_cell(ym, emp.id, dnum, want_sec, slot="sec")
                 hours_used += emp.shift_hours(data, want_sec, day)
@@ -218,7 +219,7 @@ def generate_schedule(data: ProjectData, ym: str,
         return total_norm_for_employee(data, emp, ym)
 
     def norm_of(emp: Employee) -> float:
-        return norm_base(emp) * data.settings.overwork_factor
+        return load_limit_hours(data, emp, ym)
 
     def load_ratio(emp: Employee) -> float:
         return hours_used[emp.id] / max(norm_base(emp), 1)

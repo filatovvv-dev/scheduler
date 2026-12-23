@@ -12,6 +12,7 @@ from .models import (Employee, YearCalendar, fmt_hhmm,
 
 HOURS_PER_WORKDAY = 7.2
 PRE_HOLIDAY_TRIM_HOURS = 1.0
+MAX_TOTAL_RATE = 1.5  # 1,0 + совместительство 0,5
 
 
 def get_calendar(data, year: int) -> YearCalendar | None:
@@ -95,6 +96,14 @@ def absence_reduction_days(emp: Employee, ym: str) -> list[date]:
     year, month = map(int, ym.split("-"))
     return [d for d in month_range(year, month)
             if emp.status_on(d) in (STATUS_VACATION, STATUS_SICK, STATUS_TRIP)]
+
+
+def load_limit_hours(data, emp: Employee, ym: str) -> float:
+    """Потолок часов за месяц, общий для всех: норма на 1,5 ставки
+    (за вычетом О/бл/К) × overwork_factor, по умолчанию 1,875 нормы."""
+    return monthly_norm_hours(
+        data, MAX_TOTAL_RATE, ym, absence_reduction_days(emp, ym)
+    ) * data.settings.overwork_factor
 
 
 def employee_total_rate(emp: Employee) -> float:

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from datetime import date
 
-from .calendar_norm import combined_start_end, total_norm_for_employee
+from .calendar_norm import combined_start_end, load_limit_hours
 from .scheduler import _adjacent_code
 from .models import (
     SHIFT_SLOT_COMBINED, SHIFT_SLOT_DUTY, SHIFT_SLOT_DAY, Employee,
@@ -221,13 +221,10 @@ def check_assignment(data: ProjectData, ym: str, emp: Employee, day: date,
     if slot == "sec" and old_sec:
         hours -= emp.shift_hours(data, old_sec, day)
     hours += cur_h
-    norm = total_norm_for_employee(data, emp, ym)
-    limit = norm * data.settings.overwork_factor
+    limit = load_limit_hours(data, emp, ym)
     if hours > limit:
         warns.append(f"{emp.name}: превышение допустимой месячной нагрузки "
-                     f"({round(hours, 1)} ч при норме {norm} ч "
-                     f"на суммарной ставке {emp.total_rate():g}; "
-                     "учтено предпраздничное сокращение).")
+                     f"({round(hours, 1)} ч при лимите {round(limit, 1)} ч).")
     return warns
 
 

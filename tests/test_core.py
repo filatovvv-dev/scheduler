@@ -16,7 +16,8 @@ from datetime import date
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from app.calendar_norm import (  # noqa: E402
-    combined_start_end, monthly_norm_hours, norm_for_employee,
+    combined_start_end, load_limit_hours, monthly_norm_hours,
+    norm_for_employee,
     shift_display_range, total_norm_for_employee, working_days_of_month,
 )
 from app.models import (  # noqa: E402
@@ -699,6 +700,17 @@ class TestStage1Rules(unittest.TestCase):
             self.assertAlmostEqual(
                 total_norm_for_employee(self.data, e, self.YM), want, msg=kind)
 
+    def test_load_limit_is_common_for_all_rates(self):
+        full = monthly_norm_hours(self.data, 1.0, self.YM)   # 108 ч
+        e = self._emp("Медсестра А")
+        for rate in (0.5, 1.0, 1.5):
+            e.rate = rate
+            self.assertAlmostEqual(load_limit_hours(self.data, e, self.YM),
+                                   1.875 * full)
+        self._period(e, "vacation", 11, 15)                  # минус 36 ч
+        self.assertAlmostEqual(load_limit_hours(self.data, e, self.YM),
+                               1.875 * (full - 36.0))
+
     def test_locked_night_counts_toward_demand(self):
         e = self._emp("Морозов М.М.")
         self.data.set_cell(self.YM, e.id, 1, "16-8", locked=True)
@@ -744,7 +756,7 @@ class TestStage1Rules(unittest.TestCase):
         for e in (x for x in self.data.employees if x.position_id == pos.id):
             hours = sum(e.shift_hours(self.data, c, date(2027, 1, d))
                         for d in range(1, 32) if (c := self._code(e, d)))
-            if hours > 1.25 * monthly_norm_hours(self.data, 1.0, self.YM) + 1e-6:
+            if hours > 1.875 * monthly_norm_hours(self.data, 1.0, self.YM) + 1e-6:
                 self.assertTrue(any(e.name in w and "лимит" in w
                                     for w in warnings), e.name)
 

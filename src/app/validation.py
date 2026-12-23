@@ -8,7 +8,8 @@ from __future__ import annotations
 
 from datetime import date
 
-from .calendar_norm import combined_start_end, monthly_norm_hours
+from .calendar_norm import combined_start_end, total_norm_for_employee
+from .scheduler import _adjacent_code
 from .models import (
     SHIFT_SLOT_COMBINED, SHIFT_SLOT_DUTY, SHIFT_SLOT_DAY, Employee,
     ProjectData, STATUS_OK, month_range, periods_overlap, PROFESSION_SHORT,
@@ -187,6 +188,10 @@ def check_assignment(data: ProjectData, ym: str, emp: Employee, day: date,
     if slot == "main":
         nxt = grid_codes.get((emp.id, dnum + 1))
         prev = grid_codes.get((emp.id, dnum - 1))
+        if dnum == 1:
+            prev = _adjacent_code(data, ym, emp.id, 0)
+        if dnum == len(month_range(day.year, day.month)):
+            nxt = _adjacent_code(data, ym, emp.id, dnum + 1)
         night_now = is_night(code)
         if night_now:
             if nxt:
@@ -216,7 +221,7 @@ def check_assignment(data: ProjectData, ym: str, emp: Employee, day: date,
     if slot == "sec" and old_sec:
         hours -= emp.shift_hours(data, old_sec, day)
     hours += cur_h
-    norm = monthly_norm_hours(data, emp.total_rate(), ym)
+    norm = total_norm_for_employee(data, emp, ym)
     limit = norm * data.settings.overwork_factor
     if hours > limit:
         warns.append(f"{emp.name}: превышение допустимой месячной нагрузки "

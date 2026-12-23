@@ -318,6 +318,8 @@ class ScheduleTab(ttk.Frame):
 
     def _count_uncovered(self, ym, days) -> int:
         from app.scheduler import demand_by_position
+        from app.calendar_norm import working_days_of_month
+        work_days = set(working_days_of_month(self.data, ym))
         dm = demand_by_position(self.data, ym)
         if not dm:
             return 0
@@ -356,7 +358,8 @@ class ScheduleTab(ttk.Frame):
                     and e.is_working_day_for(self.data, d))
                 if available == 0:
                     continue
-                if (counts[pid]["day"] < int(dm[pid].get("day", 0)) or
+                if ((d in work_days
+                     and counts[pid]["day"] < int(dm[pid].get("day", 0))) or
                         counts[pid]["night"] < int(dm[pid].get("night", 0))):
                     unmet = True
                     break

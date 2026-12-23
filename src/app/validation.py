@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import date
 
 from .calendar_norm import combined_start_end, load_limit_hours
-from .scheduler import _adjacent_code
+from .scheduler import _adjacent_code, breaks_long_rest
 from .models import (
     SHIFT_SLOT_COMBINED, SHIFT_SLOT_DUTY, SHIFT_SLOT_DAY, Employee,
     ProjectData, STATUS_OK, month_range, periods_overlap, PROFESSION_SHORT,
@@ -193,6 +193,15 @@ def check_assignment(data: ProjectData, ym: str, emp: Employee, day: date,
         if dnum == len(month_range(day.year, day.month)):
             nxt = _adjacent_code(data, ym, emp.id, dnum + 1)
         night_now = is_night(code)
+        last = len(month_range(day.year, day.month))
+
+        def night_on(d: int) -> bool:
+            return is_night(grid_codes.get((emp.id, d)) if 1 <= d <= last
+                            else _adjacent_code(data, ym, emp.id, d))
+
+        if night_now and breaks_long_rest(night_on, dnum):
+            warns.append(f"{emp.name}: после двух дежурств через сутки нужно "
+                         "не меньше двух свободных суток.")
         if night_now:
             if nxt:
                 warns.append(f"{emp.name}: после суточного дежурства нельзя работать "

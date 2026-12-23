@@ -711,6 +711,55 @@ class TestStage1Rules(unittest.TestCase):
         self.assertAlmostEqual(load_limit_hours(self.data, e, self.YM),
                                1.875 * (full - 36.0))
 
+    def _nights(self, e, last=31):
+        return [d for d in range(1, last + 1) if self._night(self._code(e, d))]
+
+    def _split_posts(self):
+        nurses = [e for e in self.data.employees
+                  if e.name.startswith("Медсестра")]
+        for i, e in enumerate(nurses):
+            e.group = "1" if i < 5 else "2"
+        return nurses
+
+    def test_long_rest_after_two_duties(self):
+        generate_schedule(self.data, self.YM)
+        for e in self.data.employees:
+            n = set(self._nights(e))
+            for d in n:
+                self.assertFalse({d + 2, d + 4} <= n, f"{e.name}: {sorted(n)}")
+
+    def test_duties_are_spread_evenly(self):
+        generate_schedule(self.data, self.YM)
+        for group in ([e for e in self.doctors
+                       if e.can_do_shifts(self.data) and not e.day_only
+                       and e is not self.head
+                       and e.position_id == self.doctors[0].position_id],
+                      self._split_posts()):
+            counts = [len(self._nights(e)) for e in group]
+            self.assertLessEqual(max(counts) - min(counts), 1, counts)
+        off = set(range(1, 32)) - {
+            d.day for d in working_days_of_month(self.data, self.YM)}
+        weekend = [len(off & set(self._nights(e)))
+                   for e in self.data.employees
+                   if e.name.startswith("Медсестра")]
+        self.assertLessEqual(max(weekend) - min(weekend), 2, weekend)
+
+    def test_each_post_has_a_night_nurse(self):
+        nurses = self._split_posts()
+        warnings = generate_schedule(self.data, self.YM)
+        for d in range(1, 32):
+            posts = {e.group for e in nurses if self._night(self._code(e, d))}
+            self.assertEqual(posts, {"1", "2"}, f"{d}.01")
+        self.assertFalse([w for w in warnings if "не с поста" in w])
+
+    def test_manual_check_warns_about_short_rest(self):
+        e = self.doctors[0]
+        for d in (10, 12):
+            self.data.set_cell(self.YM, e.id, d, "16-8", locked=True)
+        warns = check_assignment(self.data, self.YM, e, date(2027, 1, 14),
+                                 "16-8")
+        self.assertTrue(any("двух дежурств" in w for w in warns))
+
     def test_locked_night_counts_toward_demand(self):
         e = self._emp("Морозов М.М.")
         self.data.set_cell(self.YM, e.id, 1, "16-8", locked=True)

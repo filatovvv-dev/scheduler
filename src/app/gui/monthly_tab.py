@@ -64,7 +64,7 @@ class MonthlyTab(ttk.Frame):
                    command=lambda: self.add_period("sick")).pack(side="left", padx=2)
         ttk.Button(btns, text="Добавить командировку…",
                    command=lambda: self.add_period("trip")).pack(side="left", padx=2)
-        ttk.Button(btns, text="Добавить невыход…",
+        ttk.Button(btns, text="Отпросился (X)…",
                    command=lambda: self.add_period("noshow")).pack(side="left", padx=2)
         ttk.Button(btns, text="Удалить выбранный период",
                    command=self.remove_period).pack(side="left", padx=2)
@@ -129,7 +129,7 @@ class MonthlyTab(ttk.Frame):
             "vacation": "Отпуск",
             "sick": "Больничный",
             "trip": "Командировка",
-            "noshow": "Невыход",
+            "noshow": "Отпросился",
         }
         for p in sorted(emp.periods, key=lambda p: p.start):
             kind_ru = kind_map.get(p.kind, p.kind)
@@ -146,7 +146,7 @@ class MonthlyTab(ttk.Frame):
         default_s = fmt_date(bounds[0]) if bounds else ""
         default_e = fmt_date(bounds[1]) if bounds else ""
         _km = {"vacation": "отпуска", "sick": "больничного",
-               "trip": "командировки", "noshow": "невыхода"}
+               "trip": "командировки", "noshow": "отсутствия по просьбе"}
         kind_ru = _km.get(kind, "периода")
         start = ask_date(self.winfo_toplevel(), f"Начало {kind_ru}",
                          f"Дата начала {kind_ru} (ДД.ММ.ГГГГ):", default_s)

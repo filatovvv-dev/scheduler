@@ -144,18 +144,22 @@ STATUS_NAMES = {
     STATUS_VACATION: "Отпуск",
     STATUS_SICK: "Больничный",
     STATUS_TRIP: "Командировка",
-    STATUS_NOSHOW: "Невыход",
+    STATUS_NOSHOW: "Отпросился",
     STATUS_HIRED: "Не принят",
     STATUS_FIRED: "Уволен",
 }
+
+
+#: Нужен ли допуск к Н/С для дежурств. Временно отключено по решению заказчика.
+DUTY_REQUIRES_NARCOTICS = False
 
 
 def default_demand() -> dict:
     return {
         "врач": {"day": 2, "night": 1},
         "медсестра/медбрат": {"day": 2, "night": 1},
-        "санитар": {"day": 1, "night": 0},
-        "буфетчик": {"day": 1, "night": 0},
+        "санитар": {"day": 0, "night": 0},
+        "буфетчик": {"day": 0, "night": 0},
     }
 
 
@@ -194,10 +198,10 @@ DEFAULT_POSITIONS_TABLE = [
     ("медсестра палатная", "медсестра/медбрат", True, True, False, 2, 1),
     ("старшая медсестра", "медсестра/медбрат", False, False, False, 0, 0),
     ("и.о. старшей медсестры", "медсестра/медбрат", False, False, False, 0, 0),
-    ("санитарка палатная", "санитар", True, True, False, 1, 0),
+    ("санитарка палатная", "санитар", True, True, False, 0, 0),
     ("санитарка процедурной", "санитар", False, False, False, 0, 0),
     ("санитарка перевязочной", "санитар", False, False, False, 0, 0),
-    ("буфетчик", "буфетчик", True, False, False, 1, 0),
+    ("буфетчик", "буфетчик", True, False, False, 0, 0),
 ]
 
 
@@ -561,7 +565,7 @@ class Employee:
     def duty_codes(self, data: ProjectData) -> tuple[str, ...]:
         if not self.can_do_shifts(data):
             return ()
-        if not self.narcotics_access:
+        if DUTY_REQUIRES_NARCOTICS and not self.narcotics_access:
             return ()
         eff_rate = self.total_rate() if self.internal_part_time else float(self.rate or 0)
         if eff_rate < 1.0 - 1e-9:
@@ -668,9 +672,9 @@ class Settings:
     senior_nurse_name: str = ""
     footer_text: str = ""
     head_employee_id: int | None = None
-    demand_migration_v: int = 0
+    demand_migration_v: int = 2
     demand: dict = field(default_factory=default_demand)
-    overwork_factor: float = 1.15
+    overwork_factor: float = 1.25
     positions: list["Position"] = field(default_factory=list)
     shift_templates: list["ShiftTemplate"] = field(default_factory=list)
     production_calendar: dict[int, "YearCalendar"] = field(default_factory=dict)
@@ -725,7 +729,7 @@ class Settings:
             head_employee_id=head_emp,
             demand_migration_v=int(d.get("demand_migration_v", 0) or 0),
             demand=dem,
-            overwork_factor=float(d.get("overwork_factor", 1.15)),
+            overwork_factor=float(d.get("overwork_factor", 1.25)),
             positions=[Position.from_dict(p) for p in (d.get("positions") or [])],
             shift_templates=[ShiftTemplate.from_dict(t)
                              for t in (d.get("shift_templates") or [])],
@@ -849,7 +853,7 @@ class ProjectData:
                         continue
                     if not emp.can_do_shifts(self):
                         continue
-                    if not emp.narcotics_access:
+                    if DUTY_REQUIRES_NARCOTICS and not emp.narcotics_access:
                         continue
                     if emp.day_only and t.covers_night:
                         continue
@@ -865,7 +869,8 @@ class ProjectData:
                 if t.purpose == SHIFT_SLOT_DUTY:
                     if emp is not None and not emp.can_do_shifts(self):
                         continue
-                    if emp is not None and not emp.narcotics_access:
+                    if (DUTY_REQUIRES_NARCOTICS and emp is not None
+                            and not emp.narcotics_access):
                         continue
                     if emp is not None and emp.day_only and t.covers_night:
                         continue
@@ -977,10 +982,10 @@ class ProjectData:
                         dem.setdefault(prof, {"day": 0, "night": 0})
                         dem[prof]["day"] = int(vals.get("day", 0))
                         dem[prof]["night"] = int(vals.get("night", 0))
-            dem.setdefault("буфетчик", {"day": 1, "night": 0})
+            dem.setdefault("буфетчик", {"day": 0, "night": 0})
             data.settings.demand = dem
-            data.settings.overwork_factor = float(
-                s_raw.get("overwork_factor", 1.15))
+            factor = float(s_raw.get("overwork_factor", 1.25))
+            data.settings.overwork_factor = 1.25 if factor == 1.15 else factor
             data.settings.positions = default_positions(start_id=1)
             data.settings.shift_templates = default_shift_templates(
                 start_id=data.next_spare_id())
@@ -1204,18 +1209,30 @@ def display_group_name(grp: str) -> str:
 
 
 def _apply_position_demand_defaults(data: ProjectData) -> None:
-    """Один раз применить предустановленную потребность по названиям должностей.
-    Позиции, у которых уже что-то задано (день или ночь), не трогаются."""
-    if getattr(data.settings, "demand_migration_v", 0) >= 1:
-        return
-    defaults = {row[0]: (row[5], row[6]) for row in DEFAULT_POSITIONS_TABLE}
-    for pos in data.settings.positions:
-        if pos.demand_day == 0 and pos.demand_night == 0:
-            dd, dn = defaults.get(pos.name, (0, 0))
-            if dd or dn:
-                pos.demand_day = dd
-                pos.demand_night = dn
-    data.settings.demand_migration_v = 1
+    """Разовые обновления настроек (версия — в demand_migration_v).
+    v1: потребность по названиям должностей там, где она не задана.
+    v2: санитарки и буфетчик 0/0, лимит переработки 25%.
+    Значения, отличающиеся от прежних умолчаний, не меняются."""
+    version = getattr(data.settings, "demand_migration_v", 0)
+    if version < 1:
+        defaults = {row[0]: (row[5], row[6]) for row in DEFAULT_POSITIONS_TABLE}
+        for pos in data.settings.positions:
+            if pos.demand_day == 0 and pos.demand_night == 0:
+                dd, dn = defaults.get(pos.name, (0, 0))
+                if dd or dn:
+                    pos.demand_day = dd
+                    pos.demand_night = dn
+    if version < 2:
+        for pos in data.settings.positions:
+            if (pos.name in ("санитарка палатная", "буфетчик")
+                    and (pos.demand_day, pos.demand_night) == (1, 0)):
+                pos.demand_day = 0
+        for prof in ("санитар", "буфетчик"):
+            if data.settings.demand.get(prof) == {"day": 1, "night": 0}:
+                data.settings.demand[prof] = {"day": 0, "night": 0}
+        if abs(data.settings.overwork_factor - 1.15) < 1e-9:
+            data.settings.overwork_factor = 1.25
+    data.settings.demand_migration_v = 2
 
 
 def default_data_path() -> str:
@@ -1289,6 +1306,7 @@ class Storage:
                 if restored is not None:
                     return restored
                 raise RuntimeError(msg) from exc
+            _apply_position_demand_defaults(data)
             try:
                 self.save(data)
             except OSError as exc:

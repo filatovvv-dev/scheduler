@@ -7,7 +7,8 @@ from datetime import date, timedelta
 
 from .models import (Employee, YearCalendar, fmt_hhmm,
                      is_pre_holiday_date, parse_hhmm, shift_time_range,
-                     template_trim_hours)
+                     template_trim_hours,
+                     month_range, STATUS_VACATION, STATUS_SICK, STATUS_TRIP)
 
 HOURS_PER_WORKDAY = 7.2
 PRE_HOLIDAY_TRIM_HOURS = 1.0
@@ -77,7 +78,8 @@ def monthly_norm_hours(data, rate: float, ym: str,
                        reduction_days=()) -> float:
     """норма = rate × (раб.дни × 7.2 − предпраздн.раб.дни)
     минус rate × (7.2 − 1.0 на предпраздничном) за каждый рабочий день
-    отсутствия (reduction_days — только trip; X норму не уменьшает)."""
+    отсутствия (reduction_days: отпуск, больничный, командировка;
+    X норму не уменьшает)."""
     wd = set(working_days_of_month(data, ym))
     ph = set(pre_holiday_working_days_of_month(data, ym))
     base = len(wd) * HOURS_PER_WORKDAY - len(ph) * PRE_HOLIDAY_TRIM_HOURS
@@ -88,18 +90,11 @@ def monthly_norm_hours(data, rate: float, ym: str,
     return round(rate * max(base, 0.0), 2)
 
 
-def trip_reduction_days(emp: Employee, ym: str) -> list[date]:
+def absence_reduction_days(emp: Employee, ym: str) -> list[date]:
+    """Дни отпуска, больничного и командировки (уменьшают норму)."""
     year, month = map(int, ym.split("-"))
-    out: list[date] = []
-    for p in emp.periods:
-        if p.kind != "trip":
-            continue
-        d = p.start
-        while d <= p.end:
-            if d.year == year and d.month == month:
-                out.append(d)
-            d += timedelta(days=1)
-    return out
+    return [d for d in month_range(year, month)
+            if emp.status_on(d) in (STATUS_VACATION, STATUS_SICK, STATUS_TRIP)]
 
 
 def employee_total_rate(emp: Employee) -> float:
@@ -110,9 +105,15 @@ def employee_total_rate(emp: Employee) -> float:
 
 
 def norm_for_employee(data, emp: Employee, ym: str) -> float:
-    """Индивидуальная норма по ОСНОВНОЙ ставке (с сокращением на trip)."""
+    """Норма по ОСНОВНОЙ ставке за вычетом О/бл/К."""
     return monthly_norm_hours(
-        data, emp.rate, ym, trip_reduction_days(emp, ym))
+        data, emp.rate, ym, absence_reduction_days(emp, ym))
+
+
+def total_norm_for_employee(data, emp: Employee, ym: str) -> float:
+    """Норма по суммарной ставке за вычетом О/бл/К (база лимита нагрузки)."""
+    return monthly_norm_hours(
+        data, emp.total_rate(), ym, absence_reduction_days(emp, ym))
 
 
 def norm_display(data, emp: Employee, ym: str) -> float:

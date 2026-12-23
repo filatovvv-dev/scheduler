@@ -16,7 +16,8 @@ from datetime import date
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from app.calendar_norm import (  # noqa: E402
-    combined_start_end, monthly_norm_hours, shift_display_range,
+    combined_start_end, monthly_norm_hours, norm_for_employee,
+    shift_display_range, total_norm_for_employee, working_days_of_month,
 )
 from app.models import (  # noqa: E402
     APP_COPYRIGHT, Employee, Period, Position, ProjectData, Storage,
@@ -198,6 +199,7 @@ class TestScheduler(unittest.TestCase):
         # legacy-проект: потребность проверяется только по профессиям штата
         demand = {p: v for p, v in self.data.settings.demand.items()
                   if any(e.profession == p for e in self.data.employees)}
+        work = {d.day for d in working_days_of_month(self.data, self.ym)}
         for dnum in range(1, 31):
             counts = {p: {"day": 0, "night": 0} for p in demand}
             for e in self.data.employees:
@@ -214,8 +216,9 @@ class TestScheduler(unittest.TestCase):
                     c["day"] += 1
                     c["night"] += 1
             for p in demand:
-                self.assertGreaterEqual(counts[p]["day"], demand[p]["day"],
-                                        f"день {dnum}, {p} день")
+                if dnum in work:   # в выходные дневные не работают
+                    self.assertGreaterEqual(counts[p]["day"], demand[p]["day"],
+                                            f"день {dnum}, {p} день")
                 self.assertGreaterEqual(counts[p]["night"], demand[p]["night"],
                                         f"день {dnum}, {p} ночь")
 
@@ -277,7 +280,7 @@ class TestScheduler(unittest.TestCase):
                         for (eid, d, s) in grid if eid == e.id)
             self.assertLessEqual(hours,
                                  monthly_norm_hours(self.data, e.total_rate(),
-                                                    self.ym) * 1.15 + 1e-6)
+                                                    self.ym) * 1.25 + 1e-6)
 
     def test_midmonth_firing(self):
         e = self.data.employees[0]
@@ -432,7 +435,7 @@ class TestMigrationV1ToV2(unittest.TestCase):
                 self.assertIsNone(e.can_do_shifts_override)
             # demand содержит буфетчика
             self.assertIn("буфетчик", data.settings.demand)
-            self.assertEqual(data.settings.demand["буфетчик"]["day"], 1)
+            self.assertEqual(data.settings.demand["буфетчик"]["day"], 0)
             # department_name сохранён, hospital_name пуст
             self.assertEqual(data.settings.department_name, "Старое отделение")
             self.assertEqual(data.settings.hospital_name, "")
@@ -653,6 +656,138 @@ class TestLegacyDayOnlyRegression(unittest.TestCase):
             cal = data.settings.production_calendar.get(2026)
             self.assertNotIn(d, cal.holidays, f"праздник {d}: смена назначена")
             self.assertNotIn(d, cal.transferred_days_off)
+
+
+class TestStage1Rules(unittest.TestCase):
+    """Этап 1: утверждённые правила назначения смен (январь 2027)."""
+
+    YM = "2027-01"
+
+    def setUp(self):
+        self.data = make_project()
+        self.doctors = [e for e in self.data.employees if e.profession == "врач"]
+        self.head = next(e for e in self.data.employees if "Сидоров" in e.name)
+
+    def _emp(self, name):
+        return next(e for e in self.data.employees if e.name == name)
+
+    def _code(self, e, day, ym=None):
+        return self.data.get_cell(ym or self.YM, e.id, day)[0]
+
+    def _night(self, code):
+        t = self.data.shift_by_code(code) if code else None
+        return bool(t and t.covers_night)
+
+    def _period(self, e, kind, first, last):
+        e.periods.append(Period(id=self.data.new_id(), kind=kind,
+                                start=date(2027, 1, first),
+                                end=date(2027, 1, last)))
+
+    def _night_doctors(self, day):
+        return [e for e in self.doctors if self._night(self._code(e, day))]
+
+    def test_absence_reduces_norm_noshow_does_not(self):
+        e = self._emp("Медсестра А")
+        full = monthly_norm_hours(self.data, 1.0, self.YM)
+        for kind, reduced in (("vacation", True), ("sick", True),
+                              ("trip", True), ("noshow", False)):
+            e.periods.clear()
+            self._period(e, kind, 11, 15)   # 5 рабочих дней
+            want = full - (36.0 if reduced else 0.0)
+            self.assertAlmostEqual(norm_for_employee(self.data, e, self.YM),
+                                   want, msg=kind)
+            self.assertAlmostEqual(
+                total_norm_for_employee(self.data, e, self.YM), want, msg=kind)
+
+    def test_locked_night_counts_toward_demand(self):
+        e = self._emp("Морозов М.М.")
+        self.data.set_cell(self.YM, e.id, 1, "16-8", locked=True)
+        generate_schedule(self.data, self.YM)
+        self.assertEqual(self._night_doctors(1), [e])
+
+    def test_rest_across_month_boundary(self):
+        e = self.doctors[0]
+        self.data.set_cell("2026-12", e.id, 31, "8-8", locked=True)
+        generate_schedule(self.data, self.YM)
+        self.assertFalse(self._night(self._code(e, 1)))
+        warns = check_assignment(self.data, self.YM, e, date(2027, 1, 1), "16-8")
+        self.assertTrue(any("подряд" in w for w in warns))
+
+    def test_head_never_gets_duty(self):
+        for e in self.doctors:
+            if e is not self.head:
+                self._period(e, "sick", 12, 12)
+        warnings = generate_schedule(self.data, self.YM)
+        self.assertFalse(self._night(self._code(self.head, 12)))
+        self.assertTrue(any(w.startswith("12.01") and "назначено 0" in w
+                            for w in warnings))
+
+    def test_fallback_keeps_hard_rules(self):
+        pos = self.data.find_position_by_name("медсестра палатная")
+        pos.demand_night = 4
+        generate_schedule(self.data, self.YM)
+        last = 31
+        for e in self.data.employees:
+            for d in range(1, last + 1):
+                if not self._night(self._code(e, d)):
+                    continue
+                self.assertFalse(e.day_only or e.no_duty, e.name)
+                self.assertNotEqual(e, self.head)
+                if d < last:
+                    self.assertFalse(self._night(self._code(e, d + 1)),
+                                     f"{e.name}: две ночи подряд с {d}")
+
+    def test_overwork_is_reported_when_night_forces_it(self):
+        pos = self.data.find_position_by_name("медсестра палатная")
+        pos.demand_night = 4
+        warnings = generate_schedule(self.data, self.YM)
+        for e in (x for x in self.data.employees if x.position_id == pos.id):
+            hours = sum(e.shift_hours(self.data, c, date(2027, 1, d))
+                        for d in range(1, 32) if (c := self._code(e, d)))
+            if hours > 1.25 * monthly_norm_hours(self.data, 1.0, self.YM) + 1e-6:
+                self.assertTrue(any(e.name in w and "лимит" in w
+                                    for w in warnings), e.name)
+
+    def test_day_only_does_not_count_as_night(self):
+        for e in self.doctors:
+            e.day_only = True
+        warnings = generate_schedule(self.data, self.YM)
+        self.assertTrue(any("ночное дежурство" in w and "назначено 0" in w
+                            for w in warnings))
+
+    def test_no_day_shifts_on_days_off(self):
+        generate_schedule(self.data, self.YM)
+        work = {d.day for d in working_days_of_month(self.data, self.YM)}
+        for e in self.data.employees:
+            for d in set(range(1, 32)) - work:
+                code = self._code(e, d)
+                if code:
+                    self.assertEqual(
+                        self.data.shift_by_code(code).purpose, "duty",
+                        f"{e.name}: {d}.01 — дневная смена в выходной")
+
+    def test_narcotics_access_not_required(self):
+        e = self.doctors[0]
+        e.narcotics_access = False
+        self.assertIn("16-8", e.duty_codes(self.data))
+
+    def test_old_settings_are_upgraded_once(self):
+        s = self.data.settings
+        s.demand_migration_v = 1
+        s.overwork_factor = 1.15
+        buf = self.data.find_position_by_name("буфетчик")
+        buf.demand_day = 1
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "data.json")
+            Storage(path).save(self.data)
+            loaded = Storage(path).load()
+            self.assertEqual(loaded.settings.overwork_factor, 1.25)
+            new_buf = loaded.find_position_by_name("буфетчик")
+            self.assertEqual(new_buf.demand_day, 0)
+            new_buf.demand_day = 1          # пользователь вернул сам
+            Storage(path).save(loaded)
+            again = Storage(path).load()
+        self.assertEqual(again.find_position_by_name("буфетчик").demand_day, 1)
 
 
 # Тест 8.8 (двойной клик открывает карточку) покрывается GUI smoke-тестом:

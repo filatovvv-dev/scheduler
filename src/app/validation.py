@@ -36,8 +36,8 @@ def validate_employee_basic(emp: Employee,
     if emp.profession not in ("врач", "медсестра/медбрат", "санитар",
                               "буфетчик"):
         errors.append("Неверная профессия сотрудника.")
-    if emp.rate not in (0.5, 0.75, 1.0, 1.5):
-        errors.append("Ставка должна быть одной из: 0,5; 0,75; 1; 1,5.")
+    if emp.rate not in (0.25, 0.5, 0.75, 1.0, 1.5):
+        errors.append("Ставка должна быть одной из: 0,25; 0,5; 0,75; 1; 1,5.")
     if emp.hired_from and emp.fired_from and emp.fired_from <= emp.hired_from:
         errors.append("Дата увольнения не может быть раньше даты приёма на работу.")
     if data is not None:

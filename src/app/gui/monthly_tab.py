@@ -62,6 +62,10 @@ class MonthlyTab(ttk.Frame):
                    command=lambda: self.add_period("vacation")).pack(side="left", padx=2)
         ttk.Button(btns, text="Добавить больничный…",
                    command=lambda: self.add_period("sick")).pack(side="left", padx=2)
+        ttk.Button(btns, text="Добавить командировку…",
+                   command=lambda: self.add_period("trip")).pack(side="left", padx=2)
+        ttk.Button(btns, text="Добавить невыход…",
+                   command=lambda: self.add_period("noshow")).pack(side="left", padx=2)
         ttk.Button(btns, text="Удалить выбранный период",
                    command=self.remove_period).pack(side="left", padx=2)
 
@@ -121,8 +125,14 @@ class MonthlyTab(ttk.Frame):
         emp = self.selected_employee()
         if not emp:
             return
+        kind_map = {
+            "vacation": "Отпуск",
+            "sick": "Больничный",
+            "trip": "Командировка",
+            "noshow": "Невыход",
+        }
         for p in sorted(emp.periods, key=lambda p: p.start):
-            kind_ru = "Отпуск" if p.kind == "vacation" else "Больничный"
+            kind_ru = kind_map.get(p.kind, p.kind)
             self.tree.insert("", "end", iid=str(p.id),
                              values=(kind_ru, fmt_date(p.start), fmt_date(p.end)))
 
@@ -135,7 +145,9 @@ class MonthlyTab(ttk.Frame):
         bounds = self.current_month_bounds()
         default_s = fmt_date(bounds[0]) if bounds else ""
         default_e = fmt_date(bounds[1]) if bounds else ""
-        kind_ru = "отпуска" if kind == "vacation" else "больничного"
+        _km = {"vacation": "отпуска", "sick": "больничного",
+               "trip": "командировки", "noshow": "невыхода"}
+        kind_ru = _km.get(kind, "периода")
         start = ask_date(self.winfo_toplevel(), f"Начало {kind_ru}",
                          f"Дата начала {kind_ru} (ДД.ММ.ГГГГ):", default_s)
         if start is None:
@@ -190,7 +202,8 @@ class MonthlyTab(ttk.Frame):
         """Приём нового сотрудника с указанием даты и базовых параметров."""
         from app.gui.employees_tab import EmployeeDialog
         dlg = EmployeeDialog(self.winfo_toplevel(),
-                             "Приём на работу нового сотрудника")
+                             "Приём на работу нового сотрудника",
+                             data=self.data)
         if dlg.result is None:
             return
         emp = dlg.result

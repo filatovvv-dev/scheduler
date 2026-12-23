@@ -62,9 +62,28 @@ class PositionEditDialog(tk.Toplevel):
         ttk.Checkbutton(frm, text="Активна",
                         variable=self.var_active).grid(
             row=4, column=1, sticky="w")
+        self.var_head = tk.BooleanVar(
+            value=bool(position.is_head) if position else False)
+        self.var_dd = tk.StringVar(
+            value=str(position.demand_day if position else 0))
+        self.var_dn = tk.StringVar(
+            value=str(position.demand_night if position else 0))
+        ttk.Checkbutton(frm, text="Заведующий отделением",
+                        variable=self.var_head).grid(
+            row=5, column=1, sticky="w")
+        ttk.Label(frm, text="Потребность днём (чел.):").grid(
+            row=6, column=0, sticky="e", pady=2)
+        ttk.Spinbox(frm, from_=0, to=20, width=5,
+                    textvariable=self.var_dd).grid(
+            row=6, column=1, sticky="w", pady=2)
+        ttk.Label(frm, text="Потребность ночью (чел.):").grid(
+            row=7, column=0, sticky="e", pady=2)
+        ttk.Spinbox(frm, from_=0, to=20, width=5,
+                    textvariable=self.var_dn).grid(
+            row=7, column=1, sticky="w", pady=2)
 
         btns = ttk.Frame(frm)
-        btns.grid(row=5, column=0, columnspan=2, pady=(10, 0))
+        btns.grid(row=8, column=0, columnspan=2, pady=(10, 0))
         ttk.Button(btns, text="ОК", command=self._ok()).pack(side="left", padx=4)
         ttk.Button(btns, text="Отмена", command=self.destroy).pack(side="left")
 
@@ -86,6 +105,9 @@ class PositionEditDialog(tk.Toplevel):
                 "profession": self.var_prof.get(),
                 "is_default": bool(self.var_default.get()),
                 "can_do_shifts": bool(self.var_shifts.get()),
+                "is_head": bool(self.var_head.get()),
+                "demand_day": int(str(self.var_dd.get()).strip() or 0),
+                "demand_night": int(str(self.var_dn.get()).strip() or 0),
                 "active": bool(self.var_active.get()),
             }
             self.destroy()
@@ -139,13 +161,14 @@ class SetupWizard(tk.Toplevel):
         ttk.Checkbutton(step2, text="Использовать предустановленные",
                         variable=self.var_use_defaults,
                         command=self._reload_positions).pack(anchor="w")
-        cols = ("name", "prof", "default", "shifts")
+        cols = ("name", "prof", "default", "shifts", "head")
         self.tree_pos = ttk.Treeview(step2, columns=cols, show="headings",
                                      height=9)
-        for c, txt, w in (("name", "Должность", 300),
-                          ("prof", "Профессия", 160),
+        for c, txt, w in (("name", "Должность", 280),
+                          ("prof", "Профессия", 140),
                           ("default", "По умолчанию", 100),
-                          ("shifts", "Дежурства", 90)):
+                          ("shifts", "Дежурства", 90),
+                          ("head", "Заведующий", 90)):
             self.tree_pos.heading(c, text=txt)
             self.tree_pos.column(c, width=w, anchor="w")
         self.tree_pos.pack(fill="both", expand=True, pady=4)
@@ -199,7 +222,8 @@ class SetupWizard(tk.Toplevel):
             t.insert("", "end", values=(
                 p.name, p.profession,
                 "да" if p.is_default else "",
-                "да" if p.can_do_shifts else "нет"))
+                "да" if p.can_do_shifts else "нет",
+                "да" if p.is_head else ""))
 
     def _selected(self):
         sel = self.tree_pos.selection()
@@ -232,6 +256,9 @@ class SetupWizard(tk.Toplevel):
                     p.profession = dlg.result["profession"]
                     p.is_default = dlg.result["is_default"]
                     p.can_do_shifts = dlg.result["can_do_shifts"]
+                    p.is_head = dlg.result.get("is_head", False)
+                    p.demand_day = dlg.result.get("demand_day", 0)
+                    p.demand_night = dlg.result.get("demand_night", 0)
                     p.active = dlg.result["active"]
             self._refresh_tree()
 

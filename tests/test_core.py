@@ -68,7 +68,7 @@ class TestModels(unittest.TestCase):
         self.assertEqual(
             APP_COPYRIGHT,
             "График работы отделения. Copyright (c) CoScore Uninc., 2026. "
-            "Версия 0.2.alpha")
+            "Версия 0.3.alpha")
 
     def test_roundtrip_storage(self):
         data = make_project()
@@ -118,21 +118,21 @@ class TestModels(unittest.TestCase):
         self.assertIn("Д1", c2)
 
     def test_day_only_excludes_night_duties(self):
-        """day_only снимает только шаблоны с ночным покрытием (ПН, С24);
-        дневные дежурства ПД/В16 остаются доступными."""
+        """day_only снимает шаблоны с ночным покрытием
+        (8-8, 20-8, 16-8, 0-8); дневные дежурства (8-20) остаются."""
         data = make_project()
         pos = data.find_position_by_name("врач-нейрохирург")
         e = Employee(id=3, name="DD", profession=pos.profession,
                      position_id=pos.id, rate=1.0)
         base = set(e.duty_codes(data))
-        self.assertIn("С24", base)
-        self.assertIn("ПН", base)
+        self.assertIn("8-8", base)
+        self.assertIn("20-8", base)
         e.day_only = True
         dc = set(e.duty_codes(data))
-        self.assertNotIn("С24", dc)
-        self.assertNotIn("ПН", dc)
-        self.assertIn("ПД", dc)
-        self.assertIn("В16", dc)
+        self.assertNotIn("8-8", dc)
+        self.assertNotIn("20-8", dc)
+        self.assertIn("8-20", dc)
+        self.assertNotIn("16-8", dc)
 
     def test_status_on(self):
         e = Employee(id=1, name="X", profession="врач",
@@ -325,7 +325,7 @@ class TestExport(unittest.TestCase):
             text_rows = [[c.value for c in row] for row in ws.iter_rows()]
             flat = [str(v) for row in text_rows for v in row if v is not None]
             self.assertTrue(any("Терапевтическое" in s for s in flat))
-            self.assertTrue(any("Ноябрь" in s for s in flat))
+            self.assertTrue(any("НОЯБРЬ" in s for s in flat))
             self.assertTrue(any("Copyright (c) CoScore" in s for s in flat))
 
     def test_pdf(self):
@@ -411,7 +411,7 @@ class TestMigrationV1ToV2(unittest.TestCase):
             self.assertTrue(os.path.exists(storage._backup_path()))
             # схема обновлена и сохранена
             with open(path, encoding="utf-8") as f:
-                self.assertEqual(json.load(f)["schema_version"], 2)
+                self.assertEqual(json.load(f)["schema_version"], 3)
             self.assertEqual(len(data.employees), 5)
             # все сотрудники получили position_id из справочника
             for e in data.employees:
@@ -561,12 +561,13 @@ class TestInternalPartTimeGeneration(unittest.TestCase):
                      secondary_position_id=ms_palat.id, secondary_rate=0.5)
         data.employees.append(e)
         rows = [r for r in data.schedule_rows(self.YM) if r["emp"].id == e.id]
-        self.assertEqual(len(rows), 1, "объединённая строка для палатной м/с")
+        self.assertEqual(len(rows), 2, "основная строка + строка совмещения")
+        self.assertEqual({r["slot"] for r in rows}, {"main", "sec"})
         codes = e.allowed_shift_codes(data)
         self.assertIn("Д1", codes)
-        self.assertIn("С24", codes)
+        self.assertIn("8-8", codes)
         self.assertAlmostEqual(norm_for_employee(data, e, self.YM),
-                               round(1.5 * 143.0, 2), places=2)
+                               round(1.0 * 143.0, 2), places=2)
 
     def test_ward_nurse_without_part_time_no_s24_from_generation(self):
         """8.6: палатная м/с без внутр. совм. — С24 не появляется при ставке < 1."""
@@ -590,9 +591,9 @@ class TestInternalPartTimeGeneration(unittest.TestCase):
                      profession="медсестра/медбрат", position_id=ms_proc.id,
                      rate=1.0)
         data.employees.append(e)
-        self.assertNotIn("С24", e.duty_codes(data))       # наследует false
+        self.assertNotIn("8-8", e.duty_codes(data))       # наследует false
         e.can_do_shifts_override = True
-        self.assertIn("С24", e.duty_codes(data))          # разрешено override
+        self.assertIn("8-8", e.duty_codes(data))          # разрешено override
         e.can_do_shifts_override = False
         self.assertNotIn("С24", e.duty_codes(data))       # запрещено явно
         e.can_do_shifts_override = None
@@ -625,11 +626,10 @@ class TestExportV2(unittest.TestCase):
             joined = "\n".join(flat)
             self.assertIn("Республиканская больница им. В.А. Баранова", joined)
             self.assertIn("Нейрохирургическое отделение", joined)
-            self.assertTrue(any("(осн.)" in s for s in flat),
-                            "нет строки «ФИО (осн.)»")
-            self.assertTrue(any("(совм.)" in s for s in flat),
-                            "нет строки «ФИО (совм.)»")
-            self.assertIn("Ноябрь", joined)
+            rows_tt = [s for s in flat if "Совместитель Т.Т." in s]
+            self.assertEqual(len(rows_tt), 2,
+                             "две строки: основная + совмещение")
+            self.assertIn("НОЯБРЬ", joined)
             # сводка «часы / норма»
             self.assertTrue(any("/" in s and "ч" in s.lower() for s in flat))
 

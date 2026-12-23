@@ -1,58 +1,60 @@
 # -*- coding: utf-8 -*-
-"""Алгоритм автоматического формирования графика (ТЗ v0.1 п. 3.1.4 +
-дельта ТЗ v0.2, раздел 5).
-
-Двухпроходная эвристика в пределах месяца:
-
-ПРОХОД 1 — ночные дежурства (С24/ПН и т.п.). Право на дежурства определяется
-должностью сотрудника (Position.can_do_shifts) с возможностью индивидуального
-переопределения (Employee.can_do_shifts_override), признаком «исключение
-суточных» и допуском к наркотическим средствам (ТЗ v0.2, п. 5.2). Дежурства
-распределяются равномерно по дням с ротацией; после суточного дежурства
-предоставляется день отдыха. Нехватка людей честно отмечается предупреждением.
-
-ПРОХОД 2 — дневное покрытие шаблонами смен (Д1, Д0.75, Д0.5 и др., п. 4.1).
-Дежурство засчитывается и за дневное присутствие. Учитываются отпуска,
-больничные, даты приёма/увольнения, рабочие дни производственного календаря
-(п. 3.3) и месячная норма часов: rate × (раб.дни × 7,2 − предпраздничные).
-В том же дне сразу ставится парная смена внутреннего совместительства
-(С0.5/С0.25, пп. 4.4, 5.3) — пока часы основной смены учтены в норме.
-
-ПРОХОД 3 (страховка) — добавляет парные смены совмещения в дни, где они не
-поставлены (например, после ручных изменений основной строки); проверка
-выполняется по уже накопленным часам месяца.
-
-Ручные (заблокированные) ячейки сохраняются и не перезаписываются (п. 3.1.5);
-недопустимые ручные назначения помечаются предупреждением.
-
-Проекты в формате v0.1 перед использованием этого модуля мигрируются в схему
-v2 (models.ProjectData.migrate_v1_to_v2); отдельного legacy-режима генерации
-нет (ТЗ v0.2, п. 2.6).
-"""
+"""Алгоритм автоматического формирования графика (ТЗ v0.3)."""
 from __future__ import annotations
 
-from .calendar_norm import monthly_norm_hours
+from .calendar_norm import monthly_norm_hours, working_days_of_month
 from .models import (
     SHIFT_SLOT_COMBINED, SHIFT_SLOT_DUTY, Employee, ProjectData, STATUS_NAMES,
-    STATUS_OK, month_range,
+    STATUS_OK, month_range, STATUS_VACATION, STATUS_SICK, STATUS_TRIP,
+    is_lead_employee, shift_covers_day,
 )
 
-#: максимальное число последовательных рабочих дней (ТЗ v0.2, п. 5.7)
 MAX_CONSECUTIVE_WORK_DAYS = 6
 
 
 def compute_needs(data: ProjectData, ym: str) -> dict[str, dict[str, int]]:
-    """Потребность отделения (одинакова для всех дней месяца)."""
     return data.settings.demand
 
 
+def demand_by_position(data: ProjectData, ym: str) -> dict[int, dict[str, int]]:
+    """Потребность по должностям (Position.demand_day/night).
+    Требуемое число ограничивается сверху доступными сотрудниками:
+    day  ≤ число активных на должности;
+    night ≤ число активных с правом на дежурства (can_do_shifts + допуск).
+    Должности без активных сотрудников не попадают в потребность."""
+    active_count: dict[int, int] = {}
+    duty_count: dict[int, int] = {}
+    for e in data.employees:
+        if not e.active:
+            continue
+        pid = e.effective_position_id(data, ym)
+        if pid is None:
+            continue
+        active_count[pid] = active_count.get(pid, 0) + 1
+        if e.can_do_shifts(data) and e.narcotics_access:
+            duty_count[pid] = duty_count.get(pid, 0) + 1
+    out: dict[int, dict[str, int]] = {}
+    for pos in data.settings.positions:
+        if not pos.active:
+            continue
+        if active_count.get(pos.id, 0) == 0:
+            continue
+        dd = int(getattr(pos, "demand_day", 0) or 0)
+        dn = int(getattr(pos, "demand_night", 0) or 0)
+        if dd > 0:
+            dd = min(dd, active_count[pos.id])
+        if dn > 0:
+            dn = min(dn, duty_count.get(pos.id, 0))
+        if dd > 0 or dn > 0:
+            out[pos.id] = {"day": dd, "night": dn}
+    return out
+
+
 def _norm_base_for(data: ProjectData, emp: Employee, ym: str) -> float:
-    """Месячная норма часов (без коэффициента переработки)."""
     return monthly_norm_hours(data, emp.total_rate(), ym)
 
 
 def secondary_pair_codes(data: ProjectData) -> tuple[str, ...]:
-    """Активные парные шаблоны совмещения (С0.5/С0.25)."""
     out = []
     for t in data.settings.shift_templates:
         if t.active and t.purpose == SHIFT_SLOT_COMBINED:
@@ -61,56 +63,43 @@ def secondary_pair_codes(data: ProjectData) -> tuple[str, ...]:
 
 
 def is_day_code_v2(data: ProjectData, code: str) -> bool:
-    """Код — обычная дневная смена (не дежурство) в схеме v2."""
     tpl = data.shift_template_by_code(code)
     return tpl is not None and tpl.purpose != SHIFT_SLOT_DUTY
 
 
-def apply_secondary_pairs(data: ProjectData, ym: str) -> list[str]:
-    """Расставить парные смены внутреннего совместительства (пп. 4.4, 5.3)
-    по уже сохранённому месячному графику (используется GUI после ручной
-    корректировки основной смены и мастером при необходимости).
-
-    Правила:
-    • парная смена ставится только в день обычной дневной основной смены;
-    • в день дежурства (ПД/ПН/С24/В16) совмещение не ставится и старое
-      снимается;
-    • отпуск/больничный/выходной сотрудника снимают обе смены;
-    • заблокированные вручную ячейки 'sec' не трогаются;
-    • часы считаются с предпраздничным сокращением, контроль —
-      норма × overwork_factor.
-    Возвращает список предупреждений.
-    """
+def apply_secondary_pairs(data: ProjectData, ym: str,
+                          emp_id: int | None = None) -> list[str]:
     warnings: list[str] = []
     year, month = map(int, ym.split("-"))
     days_ = month_range(year, month)
     ndays = len(days_)
-    pairs = secondary_pair_codes(data)
     employees = [e for e in data.employees if e.active]
+    if emp_id is not None:
+        employees = [e for e in employees if e.id == emp_id]
     for emp in employees:
         split_rows = (emp.internal_part_time
                       and emp.secondary_position_id is not None
                       and emp.secondary_rate)
         norm_max = (_norm_base_for(data, emp, ym)
                     * data.settings.overwork_factor)
+        # часы за месяц — один раз (O(дни))
+        hours_used = 0.0
+        for dn in range(1, ndays + 1):
+            dd = days_[dn - 1]
+            mc, _ = data.get_cell(ym, emp.id, dn, slot="main")
+            sc, _ = data.get_cell(ym, emp.id, dn, slot="sec")
+            if mc:
+                hours_used += emp.shift_hours(data, mc, dd)
+            if sc:
+                hours_used += emp.shift_hours(data, sc, dd)
+
         for dnum in range(1, ndays + 1):
             day = days_[dnum - 1]
             main_code, _ml = data.get_cell(ym, emp.id, dnum, slot="main")
             sec_code, sec_locked = data.get_cell(ym, emp.id, dnum, slot="sec")
             ok_day = (emp.can_work_on(day)
                       and emp.status_on(day) == STATUS_OK)
-            # суммарные часы месяца (оба слота)
-            def month_hours() -> float:
-                tot = 0.0
-                for dn in range(1, ndays + 1):
-                    dd = days_[dn - 1]
-                    mc, _ = data.get_cell(ym, emp.id, dn, slot="main")
-                    sc, _ = data.get_cell(ym, emp.id, dn, slot="sec")
-                    if mc:
-                        tot += emp.shift_hours(data, mc, dd)
-                    if sc:
-                        tot += emp.shift_hours(data, sc, dd)
-                return tot
+
             want_sec: str | None = None
             if split_rows and ok_day and main_code:
                 tpl = data.shift_template_by_code(main_code)
@@ -123,14 +112,15 @@ def apply_secondary_pairs(data: ProjectData, ym: str) -> list[str]:
                             "совместительство: нет активного шаблона парной "
                             "смены (С0.5/С0.25).")
             if sec_code and sec_locked:
-                continue          # ручная блокировка парной ячейки
+                continue
             if sec_code and sec_code != want_sec:
                 data.set_cell(ym, emp.id, dnum, None, slot="sec")
+                hours_used -= emp.shift_hours(data, sec_code, day)
+                sec_code = None
             if want_sec and sec_code is None:
                 stpl = data.shift_template_by_code(want_sec)
                 if stpl is None:
                     continue
-                # соседние дни: отдых после дежурств обязателен (оба слота)
                 blocked = False
                 for nd in (dnum - 1, dnum + 1):
                     if not (1 <= nd <= ndays):
@@ -143,39 +133,36 @@ def apply_secondary_pairs(data: ProjectData, ym: str) -> list[str]:
                 if blocked:
                     warnings.append(
                         f"{emp.name}: {day:%d.%m} — совмещение "
-                        f"{want_sec} не поставлено: день отдыха после "
-                        "дежурства.")
+                        f"{want_sec} не поставлено: день отдыха после дежурства.")
                     continue
-                if month_hours() + emp.shift_hours(data, want_sec, day) \
+                if hours_used + emp.shift_hours(data, want_sec, day) \
                         > norm_max + 1e-9:
                     warnings.append(
                         f"{emp.name}: {day:%d.%m} — совмещение "
                         f"{emp.secondary_rate:g} не поместилось в норму.")
                     continue
                 data.set_cell(ym, emp.id, dnum, want_sec, slot="sec")
+                hours_used += emp.shift_hours(data, want_sec, day)
     return warnings
 
 
 def generate_schedule(data: ProjectData, ym: str,
                       respect_locked: bool = True) -> list[str]:
-    """Сформировать график на месяц ``ym`` ('YYYY-MM').
-
-    :param respect_locked: сохранять ли ручные (заблокированные) назначения.
-    :return: список предупреждений (непокрытые потребности и т.п.).
-    """
+    migrate_acting_extra_rows(data)
+    restore_expired_acting(data, ym)
     year, month = map(int, ym.split("-"))
     days = month_range(year, month)
     ndays = len(days)
     employees = [e for e in data.employees if e.active]
     demand = compute_needs(data, ym)
     warnings: list[str] = []
+    lead_of = {e.id: is_lead_employee(data, e, ym) for e in employees}
 
-    # ---- 1. Ручные (заблокированные) ячейки --------------------------------
     cells = data.month_cells(ym)
     locked: dict[tuple[int, int, str], str] = {}
     if respect_locked:
         for key, val in list(cells.items()):
-            parts = key.split(":")
+            parts = key.split(":", 2)
             if len(parts) < 2:
                 continue
             slot = parts[2] if len(parts) > 2 else "main"
@@ -186,7 +173,6 @@ def generate_schedule(data: ProjectData, ym: str,
             if val.get("code") and val.get("locked"):
                 locked[(eid, dnum, slot)] = val["code"]
 
-    # ---- 2. Полный пересчёт месяца; ручные назначения остаются -------------
     data.clear_month(ym, only_unlocked=False)
     grid: dict[tuple[int, int, str], str] = dict(locked)
 
@@ -198,55 +184,39 @@ def generate_schedule(data: ProjectData, ym: str,
         warnings.append(msg)
 
     def code_hours(emp: Employee, code: str, dnum: int) -> float:
-        """Часы смены кода в день dnum (с предпраздничным сокращением)."""
         return emp.shift_hours(data, code, days[dnum - 1])
 
     def occupied(emp_id: int, dnum: int) -> list[str]:
-        """Коды смен сотрудника в день (оба слота)."""
         out = []
+        emp = emp_by_id.get(emp_id)
+        if emp is None:
+            return out
         for slot in ("main", "sec"):
             c = grid.get((emp_id, dnum, slot))
+            if c:
+                out.append(c)
+        for r in emp.extra_rows:
+            c = grid.get((emp_id, dnum, f"extra:{r.id}"))
             if c:
                 out.append(c)
         return out
 
     def is_night_code(code: str | None) -> bool:
-        """Ночное/суточное покрытие (нельзя ставить рядом обычную смену)."""
         if not code:
             return False
         tpl = data.shift_by_code(code)
         return bool(tpl and tpl.covers_night)
 
-    for (eid, dn, slot), code in sorted(locked.items()):
-        emp = emp_by_id.get(eid)
-        if emp is None or not (1 <= dn <= ndays):
-            continue
-        hours_used[eid] += code_hours(emp, code, dn)
-        shifts_used[eid] += 1
-        day = days[dn - 1]
-        status = emp.status_on(day)
-        if status != STATUS_OK:
-            note(f"Ручная настройка: сотрудник «{emp.name}», "
-                 f"{day.strftime('%d.%m')} — смена назначена в период "
-                 f"«{STATUS_NAMES.get(status, status)}».")
-        elif slot == "main" and code not in emp.allowed_shift_codes(data):
-            note(f"Ручная настройка: сотрудник «{emp.name}», "
-                 f"{day.strftime('%d.%m')} — тип смены «{code}» недопустим "
-                 "по режиму работы сотрудника.")
-
     def norm_base(emp: Employee) -> float:
-        """Месячная норма часов (без коэффициента переработки)."""
         return monthly_norm_hours(data, emp.total_rate(), ym)
 
     def norm_of(emp: Employee) -> float:
-        """Допустимый максимум часов за месяц (норма × overwork_factor)."""
         return norm_base(emp) * data.settings.overwork_factor
 
     def load_ratio(emp: Employee) -> float:
         return hours_used[emp.id] / max(norm_base(emp), 1)
 
     def is_slot_day(emp_id: int, dnum: int) -> bool:
-        """День ``dnum`` — слот ротации (день дежурства) данного сотрудника."""
         info = slot_info.get(emp_id)
         if info is None:
             return False
@@ -254,24 +224,20 @@ def generate_schedule(data: ProjectData, ym: str,
         return dnum >= 1 and (dnum - 1 - slot) % step == 0
 
     def duty_code_for(emp: Employee) -> str | None:
-        """Основной код дежурства сотрудника (сутки предпочтительны)."""
         codes = emp.duty_codes(data)
         if not codes:
             return None
-        for prefer in ("С24", "ПН", "ПД", "В16"):
+        if emp.profession == "врач":
+            prefs = ("16-8", "8-20", "20-8", "8-8", "0-8")
+        else:
+            prefs = ("8-8", "16-8", "8-20", "20-8", "0-8")
+        for prefer in prefs:
             if prefer in codes:
                 return prefer
         return codes[0]
 
     def rest_ok(emp_id: int, dnum: int, new_codes: tuple[str, ...],
                 exclude_slot: str | None = None) -> bool:
-        """Проверка дней отдыха вокруг дежурств с учётом обоих слотов.
-
-        Правило: после суточного/ночного дежурства (в любом слоте, включая
-        парное совмещение в тот же день) следующий день полностью свободен;
-        перед дежурством — тоже. ``exclude_slot`` — слот проверяемой новой
-        смены (его ещё нет в сетке).
-        """
         night_prev = any(is_night_code(grid.get((emp_id, dnum - 1, s)))
                          for s in ("main", "sec"))
         night_next = any(is_night_code(grid.get((emp_id, dnum + 1, s)))
@@ -279,7 +245,6 @@ def generate_schedule(data: ProjectData, ym: str,
         if night_prev or night_next:
             return False
         if any(is_night_code(c) for c in new_codes):
-            # само дежурство: соседние дни должны быть полностью свободны
             for nd in (dnum - 1, dnum + 1):
                 for s in ("main", "sec"):
                     if s == exclude_slot and nd == dnum:
@@ -290,20 +255,18 @@ def generate_schedule(data: ProjectData, ym: str,
 
     def can_take(emp: Employee, dnum: int, code: str,
                  slot: str = "main") -> bool:
-        """Можно ли поставить сотруднику смену ``code`` в день ``dnum``."""
         day = days[dnum - 1]
+        if code in ("К", "X"):
+            return False
+        if slot == "main" and lead_of.get(emp.id) and code != "Д1":
+            return False
         if not emp.can_work_on(day) or emp.status_on(day) != STATUS_OK:
             return False
-        # «только дневная работа» — не планируется в выходные/праздники (P0.1);
-        # дежурства с ночным покрытием это ограничение не снимают
         if not is_night_code(code) and not emp.is_working_day_for(data, day):
             return False
         if (emp.id, dnum, slot) in grid:
             return False
-        prev_main = grid.get((emp.id, dnum - 1, "main"))
-        nxt_main = grid.get((emp.id, dnum + 1, "main"))
         if slot == "sec":
-            # парная смена совмещения — только в день обычной дневной смены
             main_c = grid.get((emp.id, dnum, "main"))
             if not main_c:
                 return False
@@ -315,7 +278,6 @@ def generate_schedule(data: ProjectData, ym: str,
                 return False
             if hours_used[emp.id] + code_hours(emp, code, dnum) > norm_of(emp):
                 return False
-            # отдых до/после дежурств — с учётом обоих слотов
             if not rest_ok(emp.id, dnum, (code,), exclude_slot="sec"):
                 return False
             return True
@@ -323,19 +285,13 @@ def generate_schedule(data: ProjectData, ym: str,
             return False
         night = is_night_code(code)
         if night:
-            # суточное дежурство: предыдущий и следующий дни должны быть
-            # свободны в обоих слотах (24 ч работы + обязательный отдых)
             if not rest_ok(emp.id, dnum, (code,), exclude_slot=slot):
                 return False
             if occupied(emp.id, dnum):
                 return False
         else:
-            # обычную смену нельзя ставить ни до, ни после ночного дежурства
-            # (проверка — по обоим слотам)
             if not rest_ok(emp.id, dnum, (code,), exclude_slot=slot):
                 return False
-            # и нельзя занимать канун собственного предстоящего дежурства:
-            # этот день зарезервирован за ротацией данного сотрудника
             if is_slot_day(emp.id, dnum + 1):
                 return False
         if hours_used[emp.id] + code_hours(emp, code, dnum) > norm_of(emp):
@@ -351,31 +307,34 @@ def generate_schedule(data: ProjectData, ym: str,
     by_prof: dict[str, list[Employee]] = {}
     for e in employees:
         by_prof.setdefault(e.profession, []).append(e)
+    by_pos: dict[int, list[Employee]] = {}
+    for e in employees:
+        _pid = e.effective_position_id(data, ym)
+        if _pid is not None:
+            by_pos.setdefault(_pid, []).append(e)
 
-    def duty_pool(prof: str) -> list[Employee]:
-        """Кандидаты на ночные дежурства профессии: право по должности
-        (или override), допуск к наркотическим средствам."""
+    def duty_pool(pos_id: int) -> list[Employee]:
         pool = []
-        for e in by_prof.get(prof, []):
+        for e in by_pos.get(pos_id, []):
+            if lead_of.get(e.id):
+                continue
             if not e.narcotics_access:
                 continue
             if duty_code_for(e) is None:
                 continue
+            if not any(e.can_work_on(d) and e.status_on(d) == STATUS_OK
+                       for d in days):
+                continue
             pool.append(e)
         return pool
 
-    # Слоты ротации дежурств: кандидаты профессии занимают циклические слоты;
-    # день d — «слотовый» (день дежурства) для сотрудника с номером s, если
-    # (d-1-s) % step == 0. Шаг ротации = len(pool): при len(pool) >= 2*n_night
-    # это даёт равномерное распределение без наложений слотов и обязательных
-    # дней отдыха. Накануне своего слотового дня сотрудник дневные смены не
-    # получает (см. can_take/is_slot_day).
-    slot_info: dict[int, tuple[int, int]] = {}   # emp_id -> (slot, step)
-    for prof, need in demand.items():
+    demand_pos = demand_by_position(data, ym)
+    slot_info: dict[int, tuple[int, int]] = {}
+    for pos_id, need in demand_pos.items():
         n_night = int(need.get("night", 0))
         if n_night <= 0:
             continue
-        pool = duty_pool(prof)
+        pool = duty_pool(pos_id)
         if not pool:
             continue
         step = len(pool)
@@ -383,11 +342,9 @@ def generate_schedule(data: ProjectData, ym: str,
             slot_info[e.id] = (i, step)
 
     def chosen_code_is_day(code: str) -> bool:
-        """Код — обычная дневная смена (не дежурство)."""
         return bool(code) and not is_night_code(code)
 
     def add_secondary_pair(emp: Employee, dnum: int) -> None:
-        """Поставить парную смену внутреннего совместительства в slot='sec'."""
         if not (emp.internal_part_time
                 and emp.secondary_position_id is not None
                 and emp.secondary_rate):
@@ -401,25 +358,71 @@ def generate_schedule(data: ProjectData, ym: str,
         if can_take(emp, dnum, sec, slot="sec"):
             assign(emp, dnum, sec, slot="sec")
 
+    for (eid, dn, slot), code in sorted(locked.items()):
+        emp = emp_by_id.get(eid)
+        if emp is None or not (1 <= dn <= ndays):
+            continue
+        hours_used[eid] += code_hours(emp, code, dn)
+        shifts_used[eid] += 1
+        day = days[dn - 1]
+        status = emp.status_on(day)
+        if status != STATUS_OK:
+            note(f"Ручная настройка: сотрудник «{emp.name}», "
+                 f"{day:%d.%m} — смена назначена в период "
+                 f"«{STATUS_NAMES.get(status, status)}».")
+        elif slot == "main" and code not in emp.allowed_shift_codes(data):
+            note(f"Ручная настройка: сотрудник «{emp.name}», "
+                 f"{day:%d.%m} — тип смены «{code}» недопустим "
+                 "по режиму работы сотрудника.")
+
     # ================= ПРОХОД 1: ночные дежурства ============================
-    # Дежурство покрывает и день, и ночь. После суточного дежурства обязателен
-    # день отдыха, поэтому один сотрудник может дежурить не чаще раза в два
-    # дня. Потребность n_night закрывается ротацией со сдвигом старта; если
-    # людей не хватает — выдаём предупреждение и максимально заполняем график.
-    # Н ставится ТОЛЬКО в слотовые дни ротации (догон вне слота ломает
-    # ротацию), непокрытая ночь честно отмечается предупреждением.
-    for prof, need in demand.items():
+    def _force_night_code(prof: str) -> str | None:
+        prefs = (("16-8", "8-20", "20-8", "8-8", "0-8")
+                 if prof == "врач"
+                 else ("8-8", "16-8", "8-20", "20-8", "0-8"))
+        for c in prefs:
+            t = data.shift_by_code(c)
+            if t is not None and t.purpose == SHIFT_SLOT_DUTY:
+                return c
+        for t in data.active_shift_templates():
+            if t.purpose == SHIFT_SLOT_DUTY:
+                return t.code
+        return None
+
+    def _pick_fallback_night(prof: str, dnum: int, used_ids: set):
+        day = days[dnum - 1]
+        cands = []
+        for e in employees:
+            if e.profession != prof or e.id in used_ids:
+                continue
+            if not e.active or not e.can_work_on(day):
+                continue
+            if e.status_on(day) != STATUS_OK:
+                continue
+            if grid.get((e.id, dnum, "main")):
+                continue
+            cands.append(e)
+        if not cands:
+            return None
+        cands.sort(key=lambda e: (
+            1 if lead_of.get(e.id) else 0,
+            1 if e.day_only else 0,
+            1 if e.no_duty else 0,
+            hours_used[e.id],
+            shifts_used[e.id],
+            e.id))
+        return cands[0]
+
+    for pos_id, need in demand_pos.items():
         n_night = int(need.get("night", 0))
         if n_night <= 0:
             continue
-        pool = duty_pool(prof)
-        if not pool:
-            note(f"({prof}): нет сотрудников с правом на суточные дежурства "
-                 "(по должности) и допуском к наркотическим средствам — "
-                 "ночное покрытие обеспечить некому.")
-            continue
+        pool = duty_pool(pos_id)
+        _ppos = data.position_by_id(pos_id)
+        pname = _ppos.name if _ppos else f"#{pos_id}"
+        prof = _ppos.profession if _ppos else ""
         short_days = 0
-        step = len(pool)
+        step = len(pool) if pool else 1
         slot_of = {e.id: i for i, e in enumerate(pool)}
         for dnum in range(1, ndays + 1):
             assigned = 0
@@ -433,25 +436,78 @@ def generate_schedule(data: ProjectData, ym: str,
                     assign(emp, dnum, dcode)
                     assigned += 1
             if assigned < n_night:
+                used_ids = {e.id for e in pool
+                            if grid.get((e.id, dnum, "main"))}
+                while assigned < n_night:
+                    cand = _pick_fallback_night(prof, dnum, used_ids)
+                    if cand is None:
+                        break
+                    fcode = _force_night_code(prof)
+                    if not fcode:
+                        break
+                    assign(cand, dnum, fcode)
+                    used_ids.add(cand.id)
+                    assigned += 1
+                    note(f"{days[dnum-1].strftime('%d.%m')}: не удалось обеспечить "
+                         f"ночное дежурство по правилам ({pname}): назначен "
+                         f"{cand.name} — не подходит, проверяйте.")
+            if assigned < n_night:
                 short_days += 1
                 note(f"{days[dnum-1].strftime('%d.%m')}: не удалось обеспечить "
-                     f"ночное дежурство ({prof}): требуется {n_night}, "
+                     f"ночное дежурство ({pname}): требуется {n_night}, "
                      f"назначено {assigned}.")
         min_pool = 2 * n_night
         if short_days and len(pool) < min_pool:
-            note(f"({prof}): для круглосуточного покрытия не хватает сотрудников "
-                 f"— нужно минимум {min_pool} с правом на суточные дежурства, "
-                 f"доступно {len(pool)}.")
+            note(f"({pname}): для круглосуточного покрытия не хватает "
+                 f"сотрудников — нужно минимум {min_pool} с правом на "
+                 f"суточные дежурства, доступно {len(pool)}.")
+    # ============ ПРОХОД 1.5: руководящие — Д1 в рабочие дни =================
+    lead_ids = {e.id for e in employees if lead_of.get(e.id)}
+    if lead_ids:
+        work_days_set = set(working_days_of_month(data, ym))
+        for emp in employees:
+            if emp.id not in lead_ids:
+                continue
+            for dnum in range(1, ndays + 1):
+                day = days[dnum - 1]
+                if day not in work_days_set:
+                    continue
+                if not emp.can_work_on(day) or emp.status_on(day) != STATUS_OK:
+                    continue
+                if can_take(emp, dnum, "Д1"):
+                    assign(emp, dnum, "Д1")
+                    add_secondary_pair(emp, dnum)
 
     # ================= ПРОХОД 2: дневное покрытие ============================
-    for prof, need in demand.items():
+    for pos_id, need in demand_pos.items():
         n_day = int(need.get("day", 0))
         if n_day <= 0:
             continue
-        pool = by_prof.get(prof, [])
+        raw_pool = [e for e in by_pos.get(pos_id, []) if not lead_of.get(e.id)]
+        pool = [e for e in raw_pool
+                if not (e.internal_part_time
+                        and e.total_rate() > 1.0 + 1e-9
+                        and not e.can_do_shifts(data))]
+        if not pool:
+            continue
+        _ppos = data.position_by_id(pos_id)
+        pname = _ppos.name if _ppos else f"#{pos_id}"
         for dnum in range(1, ndays + 1):
-            # ночное дежурство уже покрывает и дневное присутствие
-            already = sum(1 for e in pool if grid.get((e.id, dnum, "main")))
+            day = days[dnum - 1]
+            available_this_day = sum(
+                1 for e in pool
+                if e.can_work_on(day)
+                and e.status_on(day) == STATUS_OK
+                and e.is_working_day_for(data, day))
+            if available_this_day == 0:
+                continue
+            def _covers_day_code(c):
+                if not c:
+                    return False
+                t = data.shift_by_code(c)
+                return bool(t and shift_covers_day(t))
+            already = sum(1 for e in pool
+                          if _covers_day_code(grid.get((e.id, dnum, "main"))))
             options: dict[int, list[str]] = {}
             cand = []
             for e in pool:
@@ -478,17 +534,48 @@ def generate_schedule(data: ProjectData, ym: str,
                     continue
                 assign(emp, dnum, chosen)
                 already += 1
-                # --- парная смена внутреннего совместительства (пп. 4.4, 5.3):
-                # назначаем сразу в том же дне, пока часы основной смены
-                # учтены в норме; иначе Pass 3 блокируется «съеденной» нормой
                 if chosen_code_is_day(chosen):
                     add_secondary_pair(emp, dnum)
             if already < n_day:
                 note(f"{days[dnum-1].strftime('%d.%m')}: не удалось обеспечить "
-                     f"дневное покрытие ({prof}): требуется {n_day}, "
+                     f"дневное покрытие ({pname}): требуется {n_day}, "
                      f"назначено {already}.")
 
-    # ============ ПРОХОД 3: внутреннее совместительство (пп. 4.4, 5.3) =======
+    # ===== ПРОХОД 2.5: ежедневные сотрудники с внутр. совместительством ======
+    work_days_set = set(working_days_of_month(data, ym))
+    for emp in employees:
+        if lead_of.get(emp.id):
+            continue
+        if not emp.internal_part_time:
+            continue
+        if emp.total_rate() <= 1.0 + 1e-9:
+            continue
+        if emp.can_do_shifts(data):
+            continue
+        _epos = data.position_by_id(emp.effective_position_id(data, ym))
+        if _epos is None or _epos.can_do_shifts:
+            continue
+        for dnum in range(1, ndays + 1):
+            day = days[dnum - 1]
+            if day not in work_days_set:
+                continue
+            if not emp.can_work_on(day) or emp.status_on(day) != STATUS_OK:
+                continue
+            if grid.get((emp.id, dnum, "main")):
+                continue
+            opts = emp.allowed_day_codes(data)
+            if not opts:
+                continue
+            if "Д1" in opts:
+                code = "Д1"
+            else:
+                code = max(opts, key=lambda c: (data.shift_by_code(c).hours
+                                                if data.shift_by_code(c) else 0))
+            if can_take(emp, dnum, code):
+                assign(emp, dnum, code)
+                add_secondary_pair(emp, dnum)
+
+    # ============ ПРОХОД 3: внутреннее совместительство ======================
     for emp in employees:
         if not (emp.internal_part_time
                 and emp.secondary_position_id is not None
@@ -503,13 +590,12 @@ def generate_schedule(data: ProjectData, ym: str,
         for dnum in range(1, ndays + 1):
             main_c = grid.get((emp.id, dnum, "main"))
             if not main_c:
-                continue      # отпуск/больничный/выходной — совмещения нет
+                continue
             if is_night_code(main_c):
-                continue      # в день дежурства совмещение не ставим
+                continue
             if can_take(emp, dnum, sec, slot="sec"):
                 assign(emp, dnum, sec, slot="sec")
 
-    # ===== предупреждения о длинных последовательностях смен (п. 5.7) ========
     for emp in employees:
         run_len = 0
         for dnum in range(1, ndays + 1):
@@ -521,7 +607,6 @@ def generate_schedule(data: ProjectData, ym: str,
             else:
                 run_len = 0
 
-    # ================= запись результата ======================================
     for (eid, dnum, slot), code in grid.items():
         if (eid, dnum, slot) in locked:
             continue
@@ -533,12 +618,6 @@ def generate_schedule(data: ProjectData, ym: str,
 
 
 def employee_summary(data: ProjectData, ym: str) -> list[dict]:
-    """Сводка нагрузки по сотрудникам за месяц (для экспорта и сводного листа).
-
-    Учитывает оба слота (основная работа + внутреннее совместительство);
-    часы считаются по шаблонам с предпраздничным сокращением (п. 4.2),
-    норма — по производственному календарю (п. 3.3).
-    """
     year, month = map(int, ym.split("-"))
     days = month_range(year, month)
     ndays = len(days)
@@ -572,3 +651,116 @@ def employee_summary(data: ProjectData, ym: str) -> list[dict]:
             "norm_hours": norm,
         })
     return result
+
+
+def head_absent_days(data: ProjectData, ym: str) -> list[date]:
+    from datetime import date as _date
+    head = None
+    if data.settings.head_employee_id:
+        head = data.employee_by_id(data.settings.head_employee_id)
+    if head is None:
+        for e in data.employees:
+            pos = data.position_by_id(e.position_id)
+            if pos and pos.is_head:
+                head = e
+                break
+    if head is None:
+        return []
+    year, month = map(int, ym.split("-"))
+    out = []
+    for day in month_range(year, month):
+        if head.status_on(day) in (STATUS_VACATION, STATUS_SICK, STATUS_TRIP):
+            out.append(day)
+    return out
+
+
+def senior_nurse_absent_days(data: ProjectData, ym: str) -> list:
+    """Дни отсутствия старшей медсестры (по должности)."""
+    senior = None
+    for e in data.employees:
+        if not e.active:
+            continue
+        pos = data.position_by_id(e.position_id)
+        if pos and "старшая медсестра" in pos.name.lower():
+            senior = e
+            break
+    if senior is None:
+        return []
+    year, month = map(int, ym.split("-"))
+    out = []
+    for day in month_range(year, month):
+        if senior.status_on(day) in (STATUS_VACATION, STATUS_SICK, STATUS_TRIP):
+            out.append(day)
+    return out
+
+
+def acting_senior_warnings(data: ProjectData, ym: str) -> list[str]:
+    """Предупреждение: старшая медсестра отсутствует, и.о. не назначен."""
+    warns: list[str] = []
+    absent = senior_nurse_absent_days(data, ym)
+    if not absent:
+        return warns
+    if _has_acting_role(data, ym, "старшей медсестр"):
+        return warns
+    for day in absent:
+        warns.append(f"{day:%d.%m}: старшая медсестра отсутствует, "
+                     "и.о. не назначен.")
+    return warns
+
+
+def acting_warnings(data: ProjectData, ym: str) -> list[str]:
+    """Предупреждение: зав. отсутствует, и.о. не назначен."""
+    warns: list[str] = []
+    absent = head_absent_days(data, ym)
+    if not absent:
+        return warns
+    if _has_acting_role(data, ym, "заведующ"):
+        return warns
+    for day in absent:
+        warns.append(f"{day:%d.%m}: заведующий отсутствует, и.о. не назначен.")
+    return warns
+
+
+def _has_acting_role(data: ProjectData, ym: str, keyword: str) -> bool:
+    for e in data.employees:
+        if not e.active:
+            continue
+        if e.acting_month != ym or e.acting_position_id is None:
+            continue
+        pos = data.position_by_id(e.acting_position_id)
+        if pos and keyword in pos.name.lower():
+            return True
+    return False
+
+
+def migrate_acting_extra_rows(data: ProjectData) -> None:
+    """Сконвертировать устаревшие ExtraRow kind='acting'/'acting_senior'
+    в поля Employee (acting_position_id / acting_month)."""
+    for emp in data.employees:
+        keep = []
+        for r in emp.extra_rows:
+            if r.kind in ("acting", "acting_senior"):
+                months = set()
+                for ym, blob in data.schedules.items():
+                    for key in (blob or {}).get("cells", {}):
+                        if key.startswith(f"{emp.id}:") and key.endswith(f":extra:{r.id}"):
+                            months.add(ym)
+                if emp.acting_position_id is None:
+                    emp.acting_position_id = r.position_id
+                    emp.acting_month = next(iter(months)) if months else None
+                for ym in months:
+                    for d in range(1, 32):
+                        data.set_cell(ym, emp.id, d, None, slot=f"extra:{r.id}")
+            else:
+                keep.append(r)
+        emp.extra_rows = keep
+
+
+def restore_expired_acting(data: ProjectData, ym: str) -> None:
+    """Снять и.о. у сотрудников, у которых acting_month != ym."""
+    for emp in data.employees:
+        if (emp.acting_position_id is not None
+                and emp.acting_month is not None
+                and emp.acting_month != ym):
+            emp.acting_position_id = None
+            emp.acting_month = None
